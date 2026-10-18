@@ -1,5 +1,7 @@
-//! A small `less`-style pager: wrapped text, section headings, `/` search with highlights,
-//! `n`/`N`, a section list (`t`), and paging keys. Works on Windows, Linux, macOS and Android.
+//! A small `less`-style pager with vim-style motions: a cursor line, counts (`5j`), `gg`/`G`,
+//! `H`/`M`/`L`, `zt`/`zz`/`zb`, `{`/`}`, `:N` jumps and `:set nu`/`rnu` line numbers. Also wrapped
+//! text, section headings, `/` search with highlights, `n`/`N`, a section list (`t`) and paging keys.
+//! Works on Windows, Linux, macOS and Android.
 
 use crate::index::Page;
 use crossterm::{
@@ -9,6 +11,40 @@ use crossterm::{
     terminal::{self, ClearType},
 };
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+/// `:set nu` / `:set rnu`; saved in `<data dir>/pager` so they stick between runs.
+static NUMBER: AtomicBool = AtomicBool::new(false);
+static RELATIVE: AtomicBool = AtomicBool::new(false);
+
+/// Lines kept visible above and below the cursor before the view scrolls (vim's `scrolloff`).
+const SCROLLOFF: usize = 5;
+
+fn settings_file() -> std::path::PathBuf {
+    crate::pack::data_dir().join("pager")
+}
+
+fn load_settings() {
+    let text = std::fs::read_to_string(settings_file()).unwrap_or_default();
+    let has = |w: &str| text.split_whitespace().any(|x| x == w);
+    NUMBER.store(has("nu"), Relaxed);
+    RELATIVE.store(has("rnu"), Relaxed);
+}
+
+fn save_settings() {
+    let mut words = Vec::new();
+    if NUMBER.load(Relaxed) {
+        words.push("nu");
+    }
+    if RELATIVE.load(Relaxed) {
+        words.push("rnu");
+    }
+    let path = settings_file();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, words.join(" "));
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -26,6 +62,8 @@ struct Row {
 enum Mode {
     Normal,
     Search(String),
+    /// `:` command line
+    Command(String),
     Toc(usize),
     /// host builds: pick lines to send to the host's editor: (marked start, cursor), logical lines
     Select(Option<usize>, usize),
@@ -36,6 +74,12 @@ struct Pager<'a> {
     rows: Vec<Row>,
     row_of_line: Vec<usize>,
     top: usize,
+    /// cursor, as a logical line of the page
+    cursor: usize,
+    /// pending vim-style prefix: count typed so far (0 = none), and a waiting `g` / `z`
+    count: usize,
+    pend_g: bool,
+    pend_z: bool,
     width: usize,
     height: usize,
     terms: Vec<String>,
@@ -67,12 +111,17 @@ impl Drop for RawGuard {
 /// Returns the id of the page to open next ([ and ] follow the page's Previous:/Next: lines).
 pub fn run(page: &Page, start_line: usize, terms: Vec<String>) -> io::Result<Option<String>> {
     let _guard = RawGuard::new()?;
+    load_settings();
     let (w, h) = terminal::size()?;
     let mut p = Pager {
         page,
         rows: Vec::new(),
         row_of_line: Vec::new(),
         top: 0,
+        cursor: start_line,
+        count: 0,
+        pend_g: false,
+        pend_z: false,
         width: w as usize,
         height: h as usize,
         terms,
@@ -83,6 +132,7 @@ pub fn run(page: &Page, start_line: usize, terms: Vec<String>) -> io::Result<Opt
         go: None,
     };
     p.layout();
+    p.cursor = start_line.min(p.last_line());
     p.top = p.row_of_line.get(start_line).copied().unwrap_or(0);
     p.find_matches();
     if !p.matches.is_empty() {
@@ -93,13 +143,9 @@ pub fn run(page: &Page, start_line: usize, terms: Vec<String>) -> io::Result<Opt
         p.draw()?;
         match event::read()? {
             Event::Resize(w, h) => {
-                let line = p.rows.get(p.top).map_or(0, |r| r.line);
                 p.width = w as usize;
                 p.height = h as usize;
-                p.layout();
-                p.top = p.row_of_line.get(line).copied().unwrap_or(0);
-                p.find_matches();
-                p.clamp();
+                p.relayout();
             }
             Event::Key(k) if k.kind != KeyEventKind::Release => {
                 if p.key(k) {
@@ -113,11 +159,144 @@ pub fn run(page: &Page, start_line: usize, terms: Vec<String>) -> io::Result<Opt
 
 impl<'a> Pager<'a> {
     fn body_height(&self) -> usize {
-        self.height.saturating_sub(1).max(1)
+        // two bottom rows: the status bar, and below it the command / message line
+        self.height.saturating_sub(2).max(1)
+    }
+
+    fn gutter_width(&self) -> usize {
+        if NUMBER.load(Relaxed) || RELATIVE.load(Relaxed) {
+            self.page.lines().len().to_string().len().max(2) + 1
+        } else {
+            0
+        }
+    }
+
+    /// Re-wraps for the current size / gutter, keeping the top line and the cursor.
+    fn relayout(&mut self) {
+        let line = self.rows.get(self.top).map_or(0, |r| r.line);
+        self.layout();
+        self.top = self.row_of_line.get(line).copied().unwrap_or(0);
+        self.find_matches();
+        self.clamp();
+        self.keep_in_view();
+    }
+
+    fn last_line(&self) -> usize {
+        self.page.lines().len().saturating_sub(1)
+    }
+
+    /// First display row of the cursor line.
+    fn cur_row(&self) -> usize {
+        self.row_of_line.get(self.cursor).copied().unwrap_or(0)
+    }
+
+    /// Moves the cursor to a logical line and scrolls just enough to show it.
+    fn set_cursor(&mut self, line: usize) {
+        self.cursor = line.min(self.last_line());
+        let (r, body) = (self.cur_row(), self.body_height());
+        let so = self.scrolloff();
+        if r < self.top + so {
+            self.top = r.saturating_sub(so);
+        } else if r + so >= self.top + body {
+            self.top = r + so + 1 - body;
+        }
+        self.clamp();
+    }
+
+    fn scrolloff(&self) -> usize {
+        SCROLLOFF.min(self.body_height().saturating_sub(1) / 2)
+    }
+
+    /// Pulls the cursor back inside the screen (minus the scrolloff margin) after the view moved.
+    fn keep_in_view(&mut self) {
+        let (r, body, so) = (self.cur_row(), self.body_height(), self.scrolloff());
+        let last = self.rows.len().saturating_sub(1);
+        let max = self.rows.len().saturating_sub(body);
+        let lo = if self.top == 0 { 0 } else { self.top + so };
+        let hi = if self.top >= max { last } else { self.top + body - 1 - so };
+        if r < lo {
+            self.cursor = self.rows.get(lo.min(last)).map_or(0, |x| x.line);
+        } else if r > hi {
+            self.cursor = self.rows.get(hi).map_or(0, |x| x.line);
+        }
+    }
+
+    /// Scrolls the view by `delta` rows; the cursor moves along with it (Ctrl-d / Ctrl-f style).
+    fn scroll(&mut self, delta: isize) {
+        let max = self.rows.len().saturating_sub(self.body_height()) as isize;
+        self.top = (self.top as isize + delta).clamp(0, max) as usize;
+        let r = (self.cur_row() as isize + delta).clamp(0, self.rows.len() as isize - 1) as usize;
+        self.cursor = self.rows[r].line;
+        self.keep_in_view();
+    }
+
+    /// Scrolls the view without moving the cursor, unless it would leave the screen (Ctrl-e / Ctrl-y).
+    fn scroll_view(&mut self, delta: isize) {
+        let max = self.rows.len().saturating_sub(self.body_height()) as isize;
+        self.top = (self.top as isize + delta).clamp(0, max) as usize;
+        self.keep_in_view();
+    }
+
+    /// Next / previous blank line (`}` / `{`), `n` times.
+    fn paragraph(&mut self, forward: bool, n: usize) {
+        let lines = self.page.lines();
+        let step = |i: usize| if forward { (i + 1).min(lines.len() - 1) } else { i.saturating_sub(1) };
+        let edge = if forward { lines.len() - 1 } else { 0 };
+        let mut i = self.cursor;
+        for _ in 0..n {
+            while i != edge && lines[i].trim().is_empty() {
+                i = step(i);
+            }
+            while i != edge && !lines[i].trim().is_empty() {
+                i = step(i);
+            }
+        }
+        self.set_cursor(i);
+    }
+
+    /// Runs a `:` command. Returns true to quit.
+    fn command(&mut self, cmd: &str) -> bool {
+        let cmd = cmd.trim();
+        let cur = self.cursor;
+        if let Ok(n) = cmd.parse::<usize>() {
+            self.set_cursor(n.saturating_sub(1));
+        } else if cmd == "$" {
+            self.set_cursor(self.last_line());
+        } else if let Some(n) = cmd.strip_prefix('+').and_then(|n| n.parse::<usize>().ok()) {
+            self.set_cursor(cur + n);
+        } else if let Some(n) = cmd.strip_prefix('-').and_then(|n| n.parse::<usize>().ok()) {
+            self.set_cursor(cur.saturating_sub(n));
+        } else if matches!(cmd, "q" | "q!" | "quit") {
+            return true;
+        } else if let Some(opts) = cmd.strip_prefix("set ").or_else(|| cmd.strip_prefix("se ")) {
+            for o in opts.split_whitespace() {
+                let (flag, name) = match o.strip_suffix('!') {
+                    Some(n) => (None, n),
+                    None => match o.strip_prefix("no") {
+                        Some(n) => (Some(false), n),
+                        None => (Some(true), o),
+                    },
+                };
+                let target = match name {
+                    "nu" | "number" => &NUMBER,
+                    "rnu" | "relativenumber" => &RELATIVE,
+                    _ => {
+                        self.note = format!("unknown option: {o}");
+                        continue;
+                    }
+                };
+                target.store(flag.unwrap_or_else(|| !target.load(Relaxed)), Relaxed);
+            }
+            save_settings();
+            self.relayout();
+        } else if !cmd.is_empty() {
+            self.note = format!("not a command: {cmd}");
+        }
+        false
     }
 
     fn layout(&mut self) {
-        let width = self.width.max(20);
+        let width = self.width.saturating_sub(self.gutter_width()).max(20);
         self.rows.clear();
         self.row_of_line.clear();
         let headings: Vec<usize> = self.page.sections().iter().map(|s| s.line).collect();
@@ -173,6 +352,7 @@ impl<'a> Pager<'a> {
         let third = self.body_height() / 3;
         self.top = row.saturating_sub(third);
         self.clamp();
+        self.cursor = self.rows[row].line;
     }
 
     fn search(&mut self, q: &str) {
@@ -186,7 +366,7 @@ impl<'a> Pager<'a> {
             self.note = format!("pattern not found: {q}");
             return;
         }
-        let from = self.top + 1;
+        let from = self.cur_row() + 1;
         let idx = self.matches.iter().position(|m| m.0 >= from).unwrap_or(0);
         self.goto_match(idx);
     }
@@ -225,6 +405,24 @@ impl<'a> Pager<'a> {
                 }
                 return false;
             }
+            Mode::Command(buf) => {
+                match k.code {
+                    KeyCode::Esc => self.mode = Mode::Normal,
+                    KeyCode::Enter => {
+                        let c = std::mem::take(buf);
+                        self.mode = Mode::Normal;
+                        return self.command(&c);
+                    }
+                    KeyCode::Backspace => {
+                        if buf.pop().is_none() {
+                            self.mode = Mode::Normal;
+                        }
+                    }
+                    KeyCode::Char(c) if !ctrl => buf.push(c),
+                    _ => {}
+                }
+                return false;
+            }
             Mode::Toc(sel) => {
                 let n = self.page.sections().len();
                 match k.code {
@@ -238,6 +436,7 @@ impl<'a> Pager<'a> {
                         self.mode = Mode::Normal;
                         self.top = self.row_of_line.get(line).copied().unwrap_or(0);
                         self.clamp();
+                        self.cursor = line.min(self.last_line());
                     }
                     _ => {}
                 }
@@ -264,17 +463,59 @@ impl<'a> Pager<'a> {
         }
         let page = self.body_height();
         let max = self.rows.len().saturating_sub(page);
+        // vim-style prefixes: a count (`12j`), then possibly `g` or `z` waiting for a second key
+        let count = self.count;
+        let (g, z) = (std::mem::take(&mut self.pend_g), std::mem::take(&mut self.pend_z));
+        if let KeyCode::Char(c) = k.code {
+            if !ctrl && !g && !z && c.is_ascii_digit() && (c != '0' || count > 0) {
+                self.count = (count * 10 + c as usize - '0' as usize).min(100_000);
+                return false;
+            }
+        }
+        self.count = 0;
+        let n = count.max(1);
+        if g || z {
+            let r = self.cur_row();
+            match (g, k.code) {
+                (true, KeyCode::Char('g')) => self.set_cursor(count.saturating_sub(1)),
+                (true, KeyCode::Char('j')) => self.set_cursor(self.cursor + n),
+                (true, KeyCode::Char('k')) => self.set_cursor(self.cursor.saturating_sub(n)),
+                (false, KeyCode::Char('t') | KeyCode::Enter) => self.top = r.min(max),
+                (false, KeyCode::Char('z' | '.')) => self.top = r.saturating_sub(page / 2).min(max),
+                (false, KeyCode::Char('b' | '-')) => self.top = (r + 1).saturating_sub(page).min(max),
+                _ => {}
+            }
+            return false;
+        }
+        let line_at = |p: &Self, row: usize| p.rows.get(row.min(p.rows.len().saturating_sub(1))).map_or(0, |r| r.line);
         match k.code {
             KeyCode::Char('q') | KeyCode::Esc => return true,
             KeyCode::Char('c') if ctrl => return true,
-            KeyCode::Down | KeyCode::Char('j') | KeyCode::Enter => self.top = (self.top + 1).min(max),
-            KeyCode::Up | KeyCode::Char('k') => self.top = self.top.saturating_sub(1),
-            KeyCode::PageDown | KeyCode::Char(' ') | KeyCode::Char('f') => self.top = (self.top + page.saturating_sub(1)).min(max),
-            KeyCode::PageUp | KeyCode::Char('b') => self.top = self.top.saturating_sub(page.saturating_sub(1)),
-            KeyCode::Char('d') => self.top = (self.top + page / 2).min(max),
-            KeyCode::Char('u') => self.top = self.top.saturating_sub(page / 2),
-            KeyCode::Home | KeyCode::Char('g') => self.top = 0,
-            KeyCode::End | KeyCode::Char('G') => self.top = max,
+            KeyCode::Char('e') if ctrl => self.scroll_view(n as isize),
+            KeyCode::Char('y') if ctrl => self.scroll_view(-(n as isize)),
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Enter => self.set_cursor(self.cursor + n),
+            KeyCode::Up | KeyCode::Char('k') => self.set_cursor(self.cursor.saturating_sub(n)),
+            KeyCode::PageDown | KeyCode::Char(' ') | KeyCode::Char('f') => self.scroll(page.saturating_sub(1) as isize),
+            KeyCode::PageUp | KeyCode::Char('b') => self.scroll(-(page.saturating_sub(1) as isize)),
+            KeyCode::Char('d') => self.scroll((page / 2) as isize),
+            KeyCode::Char('u') => self.scroll(-((page / 2) as isize)),
+            KeyCode::Home => self.set_cursor(0),
+            KeyCode::End => self.set_cursor(self.last_line()),
+            KeyCode::Char('g') => {
+                self.pend_g = true;
+                self.count = count;
+            }
+            KeyCode::Char('z') => {
+                self.pend_z = true;
+                self.count = count;
+            }
+            KeyCode::Char('G') => self.set_cursor(if count > 0 { count - 1 } else { self.last_line() }),
+            KeyCode::Char('H') => self.set_cursor(line_at(self, self.top + n - 1)),
+            KeyCode::Char('L') => self.set_cursor(line_at(self, (self.top + page).saturating_sub(n))),
+            KeyCode::Char('M') => self.set_cursor(line_at(self, self.top + page.min(self.rows.len()) / 2)),
+            KeyCode::Char('}') => self.paragraph(true, n),
+            KeyCode::Char('{') => self.paragraph(false, n),
+            KeyCode::Char(':') => self.mode = Mode::Command(String::new()),
             code @ (KeyCode::Right | KeyCode::Left | KeyCode::Char(']' | '[' | 'c')) => {
                 let (label, what) = match code {
                     KeyCode::Right | KeyCode::Char(']') => ("Next:", "next page"),
@@ -312,7 +553,7 @@ impl<'a> Pager<'a> {
                 }
             }
             KeyCode::Char('?') => {
-                self.note = "j/k line  space/b page  d/u half  g/G ends  / search  n/N next/prev match  left/right (or [ ]) prev/next page  c contents  t sections  v select (app)  q quit".into();
+                self.note = "[N]j/k line  space/b page  d/u half  gg/G ends ([N]G line)  H/M/L screen  zt/zz/zb  {/} paragraph  :N line  :set nu/rnu  / search  n/N match  [ ] page  c contents  t sections  q quit".into();
             }
             _ => {}
         }
@@ -343,6 +584,7 @@ impl<'a> Pager<'a> {
         let mut out = io::stdout();
         queue!(out, terminal::BeginSynchronizedUpdate, cursor::MoveTo(0, 0))?;
         let body = self.body_height();
+        let gw = self.gutter_width();
         if let Mode::Toc(sel) = self.mode {
             self.draw_toc(&mut out, sel, body)?;
         } else {
@@ -353,6 +595,9 @@ impl<'a> Pager<'a> {
                     queue!(out, terminal::Clear(ClearType::UntilNewLine))?;
                     continue;
                 };
+                if gw > 0 {
+                    self.draw_gutter(&mut out, ri, row, gw)?;
+                }
                 let selected = match self.mode {
                     Mode::Select(mark, cur) => {
                         let a = mark.unwrap_or(cur);
@@ -361,31 +606,54 @@ impl<'a> Pager<'a> {
                     _ => false,
                 };
                 if selected {
-                    let text: String = row.text.chars().take(self.width.saturating_sub(1)).collect();
-                    queue!(out, SetAttribute(Attribute::Reverse), Print(pad(&text, self.width.saturating_sub(1))), SetAttribute(Attribute::Reset))?;
+                    let text: String = row.text.chars().take(self.width.saturating_sub(gw + 1)).collect();
+                    queue!(out, SetAttribute(Attribute::Reverse), Print(pad(&text, self.width.saturating_sub(gw))), SetAttribute(Attribute::Reset))?;
                 } else {
-                    self.draw_row(&mut out, ri, row)?;
+                    let on_cursor = row.line == self.cursor && matches!(self.mode, Mode::Normal | Mode::Command(_) | Mode::Search(_));
+                    self.draw_row(&mut out, ri, row, on_cursor.then_some(gw))?;
                 }
                 queue!(out, terminal::Clear(ClearType::UntilNewLine))?;
             }
         }
-        // bottom line
-        queue!(out, cursor::MoveTo(0, (self.height - 1) as u16))?;
+        // status bar, always shown; the command / message line is the row under it
+        let w = self.width.saturating_sub(1);
+        let status = self.status();
+        let mut bar: String = status.chars().take(w).collect();
+        while bar.chars().count() < w {
+            bar.push(' ');
+        }
+        queue!(out, cursor::MoveTo(0, self.height.saturating_sub(2) as u16), SetAttribute(Attribute::Reverse), Print(bar), SetAttribute(Attribute::Reset))?;
+        queue!(out, cursor::MoveTo(0, (self.height - 1) as u16), terminal::Clear(ClearType::UntilNewLine))?;
         match &self.mode {
-            Mode::Search(buf) => {
-                queue!(out, Print(format!("/{buf}")), cursor::Show)?;
-            }
+            Mode::Search(buf) => queue!(out, Print(format!("/{buf}")), cursor::Show)?,
+            Mode::Command(buf) => queue!(out, Print(format!(":{buf}")), cursor::Show)?,
             _ => {
-                let status = self.status();
-                let mut s: String = status.chars().take(self.width.saturating_sub(1)).collect();
-                while s.chars().count() < self.width.saturating_sub(1) {
-                    s.push(' ');
-                }
-                queue!(out, cursor::Hide, SetAttribute(Attribute::Reverse), Print(s), SetAttribute(Attribute::Reset))?;
+                let line: String = self.note.chars().take(w).collect();
+                queue!(out, cursor::Hide, Print(line))?;
             }
         }
         queue!(out, terminal::EndSynchronizedUpdate)?;
         out.flush()
+    }
+
+    /// Line number for display row `ri`: absolute, relative to the cursor, or both (cursor line absolute).
+    fn draw_gutter(&self, out: &mut io::Stdout, ri: usize, row: &Row, gw: usize) -> io::Result<()> {
+        let w = gw - 1;
+        if self.row_of_line.get(row.line) != Some(&ri) {
+            return queue!(out, Print(" ".repeat(gw)));
+        }
+        let (nu, rnu) = (NUMBER.load(Relaxed), RELATIVE.load(Relaxed));
+        let is_cur = row.line == self.cursor;
+        let text = match (nu, rnu, is_cur) {
+            (true, true, true) => format!("{:<w$} ", row.line + 1),
+            (_, true, _) => format!("{:>w$} ", row.line.abs_diff(self.cursor)),
+            _ => format!("{:>w$} ", row.line + 1),
+        };
+        if is_cur {
+            queue!(out, SetForegroundColor(Color::Yellow), SetAttribute(Attribute::Bold), Print(text), SetAttribute(Attribute::Reset), ResetColor)
+        } else {
+            queue!(out, SetForegroundColor(Color::DarkGrey), Print(text), ResetColor)
+        }
     }
 
     fn draw_toc(&self, out: &mut io::Stdout, sel: usize, body: usize) -> io::Result<()> {
@@ -409,7 +677,9 @@ impl<'a> Pager<'a> {
         Ok(())
     }
 
-    fn draw_row(&self, out: &mut io::Stdout, ri: usize, row: &Row) -> io::Result<()> {
+    /// `cursor_gutter` is `Some(gutter width)` on the cursor line, which gets a full-width background.
+    fn draw_row(&self, out: &mut io::Stdout, ri: usize, row: &Row, cursor_gutter: Option<usize>) -> io::Result<()> {
+        let cursor_bg = Color::AnsiValue(237);
         let chars: Vec<char> = row.text.chars().collect();
         // highlight ranges on this row
         let mut hl: Vec<(usize, usize, bool)> = Vec::new();
@@ -419,6 +689,9 @@ impl<'a> Pager<'a> {
                 break;
             }
             hl.push((m.1, m.1 + m.2, self.current == Some(idx)));
+        }
+        if cursor_gutter.is_some() {
+            queue!(out, SetBackgroundColor(cursor_bg))?;
         }
         match row.kind {
             Kind::Heading => queue!(out, SetAttribute(Attribute::Bold), SetForegroundColor(Color::Yellow))?,
@@ -432,6 +705,9 @@ impl<'a> Pager<'a> {
                 let seg: String = chars[i..end].iter().collect();
                 let (bg, fg) = if cur { (Color::Yellow, Color::Black) } else { (Color::DarkYellow, Color::Black) };
                 queue!(out, SetBackgroundColor(bg), SetForegroundColor(fg), Print(seg), ResetColor)?;
+                if cursor_gutter.is_some() {
+                    queue!(out, SetBackgroundColor(cursor_bg))?;
+                }
                 match row.kind {
                     Kind::Heading => queue!(out, SetAttribute(Attribute::Bold), SetForegroundColor(Color::Yellow))?,
                     Kind::Dim => queue!(out, SetForegroundColor(Color::DarkGrey))?,
@@ -446,14 +722,15 @@ impl<'a> Pager<'a> {
                 i = next;
             }
         }
+        if let Some(gw) = cursor_gutter {
+            let used = chars.len() + gw;
+            queue!(out, Print(" ".repeat(self.width.saturating_sub(used + 1))))?;
+        }
         queue!(out, SetAttribute(Attribute::Reset), ResetColor)?;
         Ok(())
     }
 
     fn status(&self) -> String {
-        if !self.note.is_empty() {
-            return self.note.clone();
-        }
         if let Mode::Toc(_) = self.mode {
             return format!("{} · sections · enter jump  q back", self.page.id);
         }
@@ -464,17 +741,21 @@ impl<'a> Pager<'a> {
                 "select · j/k extend  y/enter insert  esc cancel".into()
             };
         }
-        let line = self.rows.get(self.top).map_or(0, |r| r.line);
-        let sec = &self.page.sections()[self.page.section_at(line)].title;
+        let sec = &self.page.sections()[self.page.section_at(self.cursor)].title;
         let max = self.rows.len().saturating_sub(self.body_height()).max(1);
         let pct = (self.top * 100 / max).min(100);
-        let mut s = format!("{} · {} · {pct}%", self.page.id, sec.to_lowercase());
+        let mut s = format!("{} · {} · {}/{} {pct}%", self.page.id, sec.to_lowercase(), self.cursor + 1, self.page.lines().len());
         if !self.matches.is_empty() {
             let c = self.current.map_or("-".to_string(), |c| (c + 1).to_string());
             s.push_str(&format!(" · match {c}/{}", self.matches.len()));
         }
         if self.has_nav() {
             s.push_str("  [ ] page  c contents");
+        }
+        if self.count > 0 || self.pend_g || self.pend_z {
+            let (g, z) = (if self.pend_g { "g" } else { "" }, if self.pend_z { "z" } else { "" });
+            let c = if self.count > 0 { self.count.to_string() } else { String::new() };
+            s.push_str(&format!("  {c}{g}{z}"));
         }
         s.push_str("  (? help)");
         s
