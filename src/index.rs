@@ -105,6 +105,13 @@ fn read_range(path: &Path, off: u64, len: u64) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// One matching line of a page (`Index::grep`); `line` is 0-based.
+pub struct LineHit {
+    pub page: String,
+    pub line: usize,
+    pub text: String,
+}
+
 pub struct Hit {
     pub page: String,
     pub section: usize,
@@ -425,6 +432,65 @@ impl Index {
         }
     }
 
+    /// Lines matching `m`, page by page in id order. `topics` limits the topics, `only` limits to those
+    /// page ids. `max == 0` means no cap.
+    pub fn grep(&self, m: &Matcher, topics: Option<&[String]>, only: &[String], max: usize) -> Vec<LineHit> {
+        let mut cache: HashMap<PathBuf, Vec<u8>> = HashMap::new();
+        let mut scan = |mut pages: Vec<&Page>| -> Vec<LineHit> {
+            pages.sort_by(|a, b| a.id.cmp(&b.id));
+            let mut out = Vec::new();
+            for p in pages {
+                if topics.is_some_and(|ts| !ts.iter().any(|t| t == &p.topic)) {
+                    continue;
+                }
+                // cheap raw-text check first, so only pages that can match are parsed
+                if !m.tokens.is_empty() && !p.contains_all(&m.tokens, &mut cache) {
+                    continue;
+                }
+                for i in 0..p.lines().len() {
+                    if m.is_match(p, i) {
+                        out.push(LineHit { page: p.id.clone(), line: i, text: p.lines()[i].trim().to_string() });
+                        if max > 0 && out.len() >= max {
+                            return out;
+                        }
+                    }
+                }
+            }
+            out
+        };
+        if !only.is_empty() {
+            return scan(only.iter().filter_map(|id| self.pages.get(id)).collect());
+        }
+        // the word index only knows whole words / prefixes, so odd text goes straight to a full scan
+        let indexable = !m.tokens.is_empty() && m.tokens.iter().all(|t| t.chars().all(|c| c.is_alphanumeric() || c == '_'));
+        let candidates = if indexable { self.candidate_pages(&m.tokens) } else { None };
+        let narrowed = candidates.is_some();
+        let mut hits = scan(candidates.unwrap_or_else(|| self.pages.values().collect()));
+        if hits.is_empty() && narrowed {
+            hits = scan(self.pages.values().collect()); // mid-word text the index could not see
+        }
+        hits
+    }
+
+    /// Pages whose id, title or alias contain every word, exact names first.
+    pub fn find_pages(&self, query: &str) -> Vec<&Page> {
+        let words: Vec<String> = query.to_lowercase().split_whitespace().map(String::from).collect();
+        if words.is_empty() {
+            return Vec::new();
+        }
+        let mut found: Vec<&Page> = self
+            .pages
+            .values()
+            .filter(|p| {
+                let hay = format!("{} {} {}", p.id, p.title, p.aliases.join(" ")).to_lowercase();
+                words.iter().all(|w| hay.contains(w.as_str()))
+            })
+            .collect();
+        let exact = |p: &Page| p.id.rsplit('.').next() == Some(words[0].as_str()) || p.aliases.iter().any(|a| *a == words[0]);
+        found.sort_by(|a, b| (!exact(a), a.id.len(), &a.id).cmp(&(!exact(b), b.id.len(), &b.id)));
+        found
+    }
+
     /// Sections containing every word, headings weighted over body text, best first. `max == 0`
     /// means no cap. `topics`, when given, restricts candidates to those topics.
     pub fn search_filtered(&self, query: &str, max: usize, topics: Option<&[String]>) -> Vec<Hit> {
@@ -537,6 +603,62 @@ impl Index {
         }
         hits
     }
+}
+
+/// What `Index::grep` looks for: a regular expression or a literal phrase.
+pub struct Matcher {
+    kind: MatchKind,
+    /// lower-case words that must occur in a page for it to match (literal text only; empty for a regex)
+    tokens: Vec<String>,
+}
+
+enum MatchKind {
+    Literal { needle: String, case: bool, word: bool },
+    Regex(regex::Regex),
+}
+
+impl Matcher {
+    /// `regex`: `text` is a regular expression, else a literal phrase. `word` matches whole words only.
+    pub fn new(text: &str, regex: bool, case_sensitive: bool, word: bool) -> Result<Matcher, String> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("empty pattern".into());
+        }
+        if regex {
+            let pat = if word { format!(r"\b(?:{text})\b") } else { text.to_string() };
+            let re = regex::RegexBuilder::new(&pat).case_insensitive(!case_sensitive).build().map_err(|e| e.to_string())?;
+            return Ok(Matcher { kind: MatchKind::Regex(re), tokens: Vec::new() });
+        }
+        let needle = if case_sensitive { text.to_string() } else { text.to_lowercase() };
+        let tokens = text.to_lowercase().split_whitespace().map(String::from).collect();
+        Ok(Matcher { kind: MatchKind::Literal { needle, case: case_sensitive, word }, tokens })
+    }
+
+    fn is_match(&self, p: &Page, line: usize) -> bool {
+        match &self.kind {
+            MatchKind::Literal { needle, case, word } => line_has(if *case { &p.lines()[line] } else { &p.lower()[line] }, needle, *word),
+            MatchKind::Regex(re) => re.is_match(&p.lines()[line]),
+        }
+    }
+}
+
+/// Whether `line` contains `needle`; with `word` only as a whole word (not inside `foobar`).
+fn line_has(line: &str, needle: &str, word: bool) -> bool {
+    if !word {
+        return line.contains(needle);
+    }
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut from = 0;
+    while let Some(pos) = line[from..].find(needle) {
+        let (start, end) = (from + pos, from + pos + needle.len());
+        let before = line[..start].chars().next_back().map_or(true, |c| !is_word(c));
+        let after = line[end..].chars().next().map_or(true, |c| !is_word(c));
+        if before && after {
+            return true;
+        }
+        from = start + line[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
 }
 
 // ---- suggestions -------------------------------------------------------------------------------
@@ -823,6 +945,21 @@ mod tests {
 
     /// A no-match query against an indexed pack must not fall back to scoring every page (that
     /// was the bug: an empty-but-indexed candidate set was indistinguishable from "not indexed").
+    #[test]
+    fn grep_literal_and_regex() {
+        let dir = temp_pack(&[("a", "A(1)       man       A(1)\n\n       NAME\n\n       Foo bar\n\n       foobar baz\n")]);
+        let mut ix = Index::default();
+        ix.load_pack(&dir);
+        let lines = |m: &Matcher| ix.grep(m, None, &[], 0).into_iter().map(|h| h.text).collect::<Vec<_>>();
+        assert_eq!(lines(&Matcher::new("foo", false, false, false).unwrap()), ["Foo bar", "foobar baz"]);
+        assert_eq!(lines(&Matcher::new("foo", false, true, false).unwrap()), ["foobar baz"]);
+        assert_eq!(lines(&Matcher::new("foo", false, false, true).unwrap()), ["Foo bar"]);
+        assert_eq!(lines(&Matcher::new("fo+ ?bar", true, false, false).unwrap()), ["Foo bar", "foobar baz"]);
+        assert_eq!(lines(&Matcher::new(r"^foo\s", true, true, false).unwrap()), Vec::<String>::new());
+        assert!(Matcher::new("(", true, false, false).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn no_match_on_indexed_pack_scans_nothing() {
         let dir = temp_pack(&[

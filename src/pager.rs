@@ -1,7 +1,8 @@
 //! A small `less`-style pager with vim-style motions: a cursor line, counts (`5j`), `gg`/`G`,
 //! `H`/`M`/`L`, `zt`/`zz`/`zb`, `{`/`}`, `:N` jumps and `:set nu`/`rnu` line numbers. Also wrapped
 //! text, section headings, `/` search with highlights, `n`/`N`, a section list (`t`) and paging keys.
-//! Works on Windows, Linux, macOS and Android.
+//! `?` searches backwards, `:grep words` searches every installed page and `:open name` jumps to a
+//! page (both are handed back to `main.rs` as a `Nav`). Works on Windows, Linux, macOS and Android.
 
 use crate::index::Page;
 use crossterm::{
@@ -12,6 +13,68 @@ use crossterm::{
 };
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::Mutex;
+
+/// Marks a search term as a regular expression (see `regex_term`).
+const REGEX_MARK: char = '\u{1}';
+
+/// A `terms` entry for `run` that is a regular expression, not plain text.
+pub fn regex_term(pattern: &str) -> String {
+    format!("{REGEX_MARK}{pattern}")
+}
+
+/// Where the pager wants to go next; `main.rs` does the work (it owns the index and the pickers).
+/// The `usize` is the cursor line, so a cancelled picker returns to the same spot.
+pub enum Nav {
+    /// a page id (from `[` / `]` / `c`)
+    Page(String),
+    /// `:open name`
+    Open(String, usize),
+    /// `:grep words`
+    Grep(String, usize),
+}
+
+/// Session history for the `/` `?` prompt and the `:` prompt (Up / Down recall).
+static SEARCH_HIST: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static CMD_HIST: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn remember(hist: &Mutex<Vec<String>>, entry: &str) {
+    if let Ok(mut v) = hist.lock() {
+        if !entry.is_empty() && v.last().map(String::as_str) != Some(entry) {
+            v.push(entry.to_string());
+        }
+    }
+}
+
+/// Up / Down through `hist`; `pos` is `usize::MAX` when not browsing.
+fn recall(hist: &Mutex<Vec<String>>, pos: &mut usize, up: bool) -> Option<String> {
+    let v = hist.lock().ok()?;
+    if v.is_empty() || (!up && *pos == usize::MAX) {
+        return None;
+    }
+    if up {
+        *pos = if *pos == usize::MAX { v.len() - 1 } else { pos.saturating_sub(1) };
+        v.get(*pos).cloned()
+    } else if *pos + 1 < v.len() {
+        *pos += 1;
+        v.get(*pos).cloned()
+    } else {
+        *pos = usize::MAX;
+        Some(String::new())
+    }
+}
+
+const HELP: &[&str] = &[
+    "move      j k  down/up [N]     gg G  top/bottom, [N]G = line N     H M L  screen top/middle/bottom",
+    "          { }  paragraph       ctrl-e ctrl-y  scroll a line         :N :$ :+N :-N  jump to a line",
+    "scroll    space f  page down   b  page up   d u  half page   zt zz zb  cursor line to top/middle/bottom",
+    "search    /text  forward   ?text  backward   n N  next/previous   up/down in the prompt  history",
+    "          the text is a regex (a\\.b, ^foo, x|y, \\bword\\b); lower-case ignores case, a capital makes it exact",
+    "pman      :grep regex  search every installed page (S)     :open name  jump to a page (O)",
+    "          [ ] or left/right  previous/next page   c  contents   t  sections",
+    "view      :set nu  :set rnu  line numbers (also nonu, nornu, nu!, rnu!; saved)",
+    "other     :help or F1  this screen     q or :q  quit",
+];
 
 /// `:set nu` / `:set rnu`; saved in `<data dir>/pager` so they stick between runs.
 static NUMBER: AtomicBool = AtomicBool::new(false);
@@ -62,6 +125,7 @@ struct Row {
 enum Mode {
     Normal,
     Search(String),
+    Help,
     /// `:` command line
     Command(String),
     Toc(usize),
@@ -88,7 +152,15 @@ struct Pager<'a> {
     current: Option<usize>,
     mode: Mode,
     note: String,
-    go: Option<String>,
+    go: Option<Nav>,
+    /// the search pattern when it is a regular expression (else `terms` holds plain text)
+    regex: Option<regex::Regex>,
+    /// `/` (true) or `?` (false) was the last search
+    search_fwd: bool,
+    /// the last search had a capital letter, so it matches case
+    case_sensitive: bool,
+    /// position in the prompt history, `usize::MAX` when not browsing
+    hist_pos: usize,
 }
 
 struct RawGuard;
@@ -108,8 +180,8 @@ impl Drop for RawGuard {
     }
 }
 
-/// Returns the id of the page to open next ([ and ] follow the page's Previous:/Next: lines).
-pub fn run(page: &Page, start_line: usize, terms: Vec<String>) -> io::Result<Option<String>> {
+/// Returns where to go next, if anywhere ([ and ] follow the page's Previous:/Next: lines).
+pub fn run(page: &Page, start_line: usize, terms: Vec<String>, note: &str) -> io::Result<Option<Nav>> {
     let _guard = RawGuard::new()?;
     load_settings();
     let (w, h) = terminal::size()?;
@@ -128,9 +200,16 @@ pub fn run(page: &Page, start_line: usize, terms: Vec<String>) -> io::Result<Opt
         matches: Vec::new(),
         current: None,
         mode: Mode::Normal,
-        note: String::new(),
+        note: note.to_string(),
         go: None,
+        regex: None,
+        search_fwd: true,
+        case_sensitive: false,
+        hist_pos: usize::MAX,
     };
+    if let Some(pat) = p.terms.first().and_then(|t| t.strip_prefix(REGEX_MARK)).map(String::from) {
+        p.set_pattern(&pat);
+    }
     p.layout();
     p.cursor = start_line.min(p.last_line());
     p.top = p.row_of_line.get(start_line).copied().unwrap_or(0);
@@ -289,6 +368,22 @@ impl<'a> Pager<'a> {
             }
             save_settings();
             self.relayout();
+        } else if matches!(cmd, "help" | "h") {
+            self.mode = Mode::Help;
+        } else if let Some(rest) = command_arg(cmd, &["grep", "gr", "k", "vimgrep"]) {
+            if rest.is_empty() {
+                self.note = "usage: :grep words".into();
+            } else {
+                self.go = Some(Nav::Grep(rest.to_string(), self.cursor));
+                return true;
+            }
+        } else if let Some(rest) = command_arg(cmd, &["open", "o", "find", "f", "e", "edit"]) {
+            if rest.is_empty() {
+                self.note = "usage: :open page-name".into();
+            } else {
+                self.go = Some(Nav::Open(rest.to_string(), self.cursor));
+                return true;
+            }
         } else if !cmd.is_empty() {
             self.note = format!("not a command: {cmd}");
         }
@@ -322,10 +417,38 @@ impl<'a> Pager<'a> {
         }
     }
 
+    /// Sets the search pattern: a regular expression (smartcase), or plain text when it does not compile.
+    /// Returns false for the plain-text fallback.
+    fn set_pattern(&mut self, q: &str) -> bool {
+        self.case_sensitive = q.chars().any(char::is_uppercase);
+        match regex::RegexBuilder::new(q).case_insensitive(!self.case_sensitive).build() {
+            Ok(re) => {
+                self.regex = Some(re);
+                self.terms.clear();
+                true
+            }
+            Err(_) => {
+                self.regex = None;
+                self.terms = vec![if self.case_sensitive { q.to_string() } else { q.to_lowercase() }];
+                false
+            }
+        }
+    }
+
     fn find_matches(&mut self) {
         self.matches.clear();
+        if let Some(re) = &self.regex {
+            for (ri, row) in self.rows.iter().enumerate() {
+                for m in re.find_iter(&row.text).filter(|m| !m.is_empty()) {
+                    let start = row.text[..m.start()].chars().count();
+                    self.matches.push((ri, start, row.text[m.start()..m.end()].chars().count()));
+                }
+            }
+            self.current = None;
+            return;
+        }
         for (ri, row) in self.rows.iter().enumerate() {
-            let chars: Vec<char> = row.text.to_lowercase().chars().collect();
+            let chars: Vec<char> = if self.case_sensitive { row.text.chars().collect() } else { row.text.to_lowercase().chars().collect() };
             for t in &self.terms {
                 let needle: Vec<char> = t.chars().collect();
                 if needle.is_empty() || chars.len() < needle.len() {
@@ -356,24 +479,32 @@ impl<'a> Pager<'a> {
     }
 
     fn search(&mut self, q: &str) {
-        let q = q.trim().to_lowercase();
+        let q = q.trim();
         if q.is_empty() {
             return;
         }
-        self.terms = vec![q.clone()];
+        // a regular expression, smartcase: a capital letter in the pattern makes it exact
+        let is_regex = self.set_pattern(q);
         self.find_matches();
         if self.matches.is_empty() {
             self.note = format!("pattern not found: {q}");
             return;
         }
-        let from = self.cur_row() + 1;
-        let idx = self.matches.iter().position(|m| m.0 >= from).unwrap_or(0);
+        if !is_regex {
+            self.note = "not a valid regex, searching for the text".into();
+        }
+        let row = self.cur_row();
+        let idx = if self.search_fwd {
+            self.matches.iter().position(|m| m.0 > row).unwrap_or(0)
+        } else {
+            self.matches.iter().rposition(|m| m.0 < row).unwrap_or(self.matches.len() - 1)
+        };
         self.goto_match(idx);
     }
 
     fn step_match(&mut self, forward: bool) {
         if self.matches.is_empty() {
-            self.note = "no search pattern (use /word)".into();
+            self.note = "no search pattern (use /word or ?word)".into();
             return;
         }
         let n = self.matches.len();
@@ -393,7 +524,13 @@ impl<'a> Pager<'a> {
                     KeyCode::Enter => {
                         let q = std::mem::take(buf);
                         self.mode = Mode::Normal;
+                        remember(&SEARCH_HIST, q.trim());
                         self.search(&q);
+                    }
+                    KeyCode::Up | KeyCode::Down => {
+                        if let Some(h) = recall(&SEARCH_HIST, &mut self.hist_pos, k.code == KeyCode::Up) {
+                            *buf = h;
+                        }
                     }
                     KeyCode::Backspace => {
                         if buf.pop().is_none() {
@@ -405,13 +542,23 @@ impl<'a> Pager<'a> {
                 }
                 return false;
             }
+            Mode::Help => {
+                self.mode = Mode::Normal;
+                return false;
+            }
             Mode::Command(buf) => {
                 match k.code {
                     KeyCode::Esc => self.mode = Mode::Normal,
                     KeyCode::Enter => {
                         let c = std::mem::take(buf);
                         self.mode = Mode::Normal;
+                        remember(&CMD_HIST, c.trim());
                         return self.command(&c);
+                    }
+                    KeyCode::Up | KeyCode::Down => {
+                        if let Some(h) = recall(&CMD_HIST, &mut self.hist_pos, k.code == KeyCode::Up) {
+                            *buf = h;
+                        }
                     }
                     KeyCode::Backspace => {
                         if buf.pop().is_none() {
@@ -515,7 +662,10 @@ impl<'a> Pager<'a> {
             KeyCode::Char('M') => self.set_cursor(line_at(self, self.top + page.min(self.rows.len()) / 2)),
             KeyCode::Char('}') => self.paragraph(true, n),
             KeyCode::Char('{') => self.paragraph(false, n),
-            KeyCode::Char(':') => self.mode = Mode::Command(String::new()),
+            KeyCode::Char(':') => {
+                self.hist_pos = usize::MAX;
+                self.mode = Mode::Command(String::new());
+            }
             code @ (KeyCode::Right | KeyCode::Left | KeyCode::Char(']' | '[' | 'c')) => {
                 let (label, what) = match code {
                     KeyCode::Right | KeyCode::Char(']') => ("Next:", "next page"),
@@ -531,15 +681,23 @@ impl<'a> Pager<'a> {
                 });
                 match target {
                     Some(id) if !id.is_empty() => {
-                        self.go = Some(id);
+                        self.go = Some(Nav::Page(id));
                         return true;
                     }
                     _ => self.note = format!("no {what}"),
                 }
             }
-            KeyCode::Char('/') => self.mode = Mode::Search(String::new()),
-            KeyCode::Char('n') => self.step_match(true),
-            KeyCode::Char('N') => self.step_match(false),
+            KeyCode::Char('/') | KeyCode::Char('?') => {
+                self.search_fwd = k.code == KeyCode::Char('/');
+                self.hist_pos = usize::MAX;
+                self.mode = Mode::Search(String::new());
+            }
+            KeyCode::Char('n') => self.step_match(self.search_fwd),
+            KeyCode::Char('N') => self.step_match(!self.search_fwd),
+            KeyCode::Char('S') | KeyCode::Char('O') => {
+                self.hist_pos = usize::MAX;
+                self.mode = Mode::Command(if k.code == KeyCode::Char('S') { "grep " } else { "open " }.to_string());
+            }
             KeyCode::Char('t') => {
                 let line = self.rows.get(self.top).map_or(0, |r| r.line);
                 self.mode = Mode::Toc(self.page.section_at(line));
@@ -552,9 +710,7 @@ impl<'a> Pager<'a> {
                     self.note = "line selection is for the phone app".into();
                 }
             }
-            KeyCode::Char('?') => {
-                self.note = "[N]j/k line  space/b page  d/u half  gg/G ends ([N]G line)  H/M/L screen  zt/zz/zb  {/} paragraph  :N line  :set nu/rnu  / search  n/N match  [ ] page  c contents  t sections  q quit".into();
-            }
+            KeyCode::F(1) | KeyCode::Char('h') => self.mode = Mode::Help,
             _ => {}
         }
         false
@@ -587,6 +743,12 @@ impl<'a> Pager<'a> {
         let gw = self.gutter_width();
         if let Mode::Toc(sel) = self.mode {
             self.draw_toc(&mut out, sel, body)?;
+        } else if let Mode::Help = self.mode {
+            for y in 0..body {
+                queue!(out, cursor::MoveTo(0, y as u16))?;
+                let line: String = HELP.get(y).map_or("", |l| l).chars().take(self.width.saturating_sub(1)).collect();
+                queue!(out, Print(line), terminal::Clear(ClearType::UntilNewLine))?;
+            }
         } else {
             for y in 0..body {
                 let ri = self.top + y;
@@ -625,7 +787,7 @@ impl<'a> Pager<'a> {
         queue!(out, cursor::MoveTo(0, self.height.saturating_sub(2) as u16), SetAttribute(Attribute::Reverse), Print(bar), SetAttribute(Attribute::Reset))?;
         queue!(out, cursor::MoveTo(0, (self.height - 1) as u16), terminal::Clear(ClearType::UntilNewLine))?;
         match &self.mode {
-            Mode::Search(buf) => queue!(out, Print(format!("/{buf}")), cursor::Show)?,
+            Mode::Search(buf) => queue!(out, Print(format!("{}{buf}", if self.search_fwd { '/' } else { '?' })), cursor::Show)?,
             Mode::Command(buf) => queue!(out, Print(format!(":{buf}")), cursor::Show)?,
             _ => {
                 let line: String = self.note.chars().take(w).collect();
@@ -731,6 +893,9 @@ impl<'a> Pager<'a> {
     }
 
     fn status(&self) -> String {
+        if let Mode::Help = self.mode {
+            return format!("{} · help · any key to close", self.page.id);
+        }
         if let Mode::Toc(_) = self.mode {
             return format!("{} · sections · enter jump  q back", self.page.id);
         }
@@ -757,7 +922,7 @@ impl<'a> Pager<'a> {
             let c = if self.count > 0 { self.count.to_string() } else { String::new() };
             s.push_str(&format!("  {c}{g}{z}"));
         }
-        s.push_str("  (? help)");
+        s.push_str("  (F1 help)");
         s
     }
 
@@ -769,6 +934,12 @@ impl<'a> Pager<'a> {
             .iter()
             .any(|l| l.contains("Previous:") || l.contains("Next:") || l.contains("Contents:"))
     }
+}
+
+/// The argument of `:name arg` when `name` is one of `names`.
+fn command_arg<'a>(cmd: &'a str, names: &[&str]) -> Option<&'a str> {
+    let (head, rest) = cmd.split_once(char::is_whitespace).unwrap_or((cmd, ""));
+    names.contains(&head).then(|| rest.trim())
 }
 
 /// Word-wraps `text` to `width` chars, keeping a leading indent on continuation lines of

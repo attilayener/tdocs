@@ -6,6 +6,7 @@ mod index;
 mod md;
 mod pack;
 mod pager;
+use pager::Nav;
 mod repl;
 mod searchidx;
 #[cfg(unix)]
@@ -30,6 +31,11 @@ usage:
   pman <function>              open the page that documents it (pman sprintf)
   pman -k <words> [-t topic|pack]... [-n max] [--all] [--by-page]
                                ranked search of every installed pack
+  pman -g <regex> [-t topic|pack]... [-p page]... [-n max] [--all] [-s|-i] [-w] [-F]
+                               grep: every line matching the regex, as page:line: text
+                               (-p one page, -s match case, -i ignore case, -w whole word,
+                               -F plain text; default: case matters only if there is a capital)
+  pman -f <words>              find pages by name or title
   pman reindex [pack...]       (re)build search.idx for installed packs lacking one
   pman list [topic]            topics, or the pages of one topic
   pman pack list               available and installed packs, grouped
@@ -47,7 +53,8 @@ examples:
   pman c printf        pman c syntax        pman ts generics
   pman py str.join     pman -k type guard   pman c 2.1
 
-in a page: j/k line  space/b page  d/u half  g/G ends  / search  n/N next/prev  t sections  q quit
+in a page: j/k line  space/b page  d/u half  gg/G ends  /text ?text search  n/N next/prev  t sections
+            :N line  :set nu/rnu  :grep words  :open name  F1 all keys  q quit
 When output is not a terminal the page is printed as plain text.
 env: PMAN_HOME (data dir), PMAN_REGISTRY (registry URL or file), PMAN_DOCS (extra docs dir)";
 
@@ -96,6 +103,15 @@ fn run(args: &[String]) -> Result<(), String> {
             ensure_indexes();
             let ix = load_index();
             apropos(&ix, &args[1..])
+        }
+        "-g" | "--grep" => {
+            ensure_indexes();
+            let ix = load_index();
+            grep_cmd(&ix, &args[1..])
+        }
+        "-f" | "--find" => {
+            let ix = load_index();
+            find_cmd(&ix, &args[1..])
         }
         "reindex" => reindex(&args[1..]),
         "license" => license(args.get(1).map(String::as_str)),
@@ -362,20 +378,35 @@ fn contents(ix: &Index, toc: &index::Page) -> Result<(), String> {
     Ok(())
 }
 
-/// Shows a page in the pager, or as plain text when stdout is not a terminal.
+/// Shows a page in the pager, or as plain text when stdout is not a terminal. In the pager `[` `]` `c`,
+/// `:open` and `:grep` move on to other pages from here.
 fn show(ix: &Index, id: &str, line: usize, terms: Vec<String>, section_only: bool) -> Result<(), String> {
     let page = ix.page(id).ok_or("page vanished")?;
     if tty() && io::stdin().is_terminal() && page.id.ends_with("_contents") {
         return contents(ix, page);
     }
     if tty() {
-        let mut next = pager::run(page, line, terms).map_err(|e| e.to_string())?;
-        while let Some(target) = next {
-            let Some(p) = ix.page(&target) else { break };
-            if p.id.ends_with("_contents") {
+        let (mut cur, mut line, mut terms, mut note) = (id.to_string(), line, terms, String::new());
+        let mut first = true;
+        loop {
+            let Some(p) = ix.page(&cur) else { break };
+            if !first && p.id.ends_with("_contents") {
                 return contents(ix, p);
             }
-            next = pager::run(p, 0, vec![]).map_err(|e| e.to_string())?;
+            first = false;
+            match pager::run(p, line, terms.clone(), &note).map_err(|e| e.to_string())? {
+                None => break,
+                Some(Nav::Page(target)) => (cur, line, terms, note) = (target, 0, vec![], String::new()),
+                Some(Nav::Open(name, at)) => match open_name(ix, &name)? {
+                    Opened::Page(target) => (cur, line, terms, note) = (target, 0, vec![], String::new()),
+                    Opened::Nothing => (line, note) = (at, format!("no page matches '{name}'")),
+                    Opened::Cancelled => (line, note) = (at, String::new()),
+                },
+                Some(Nav::Grep(query, at)) => {
+                    let found = grep_pick(ix, &query)?;
+                    (line, note) = (at, if found { String::new() } else { format!("nothing found for '{query}'") });
+                }
+            }
         }
         return Ok(());
     }
@@ -391,6 +422,158 @@ fn show(ix: &Index, id: &str, line: usize, terms: Vec<String>, section_only: boo
         if writeln!(out, "{l}").is_err() {
             break; // closed pipe, e.g. | head
         }
+    }
+    Ok(())
+}
+
+enum Opened {
+    Page(String),
+    Nothing,
+    Cancelled,
+}
+
+/// `:open name`: a page id or alias, else the pages whose name or title match (one opens, several are listed).
+fn open_name(ix: &Index, name: &str) -> Result<Opened, String> {
+    let key = name.trim().to_lowercase();
+    if let Some(p) = ix.page(&key).or_else(|| ix.by_name(&key)) {
+        return Ok(Opened::Page(p.id.clone()));
+    }
+    let found = ix.find_pages(name);
+    match found.len() {
+        0 => Ok(Opened::Nothing),
+        1 => Ok(Opened::Page(found[0].id.clone())),
+        _ => {
+            let items: Vec<(String, String)> = found.iter().map(|p| (p.id.clone(), p.title.to_lowercase())).collect();
+            let title = format!("find '{}' - {} pages", name.trim(), items.len());
+            let (mut filter, mut selected) = (String::new(), 0usize);
+            let chosen = pager::pick(&title, &items, &mut filter, &mut selected).map_err(|e| e.to_string())?;
+            Ok(chosen.map_or(Opened::Cancelled, |i| Opened::Page(items[i].0.clone())))
+        }
+    }
+}
+
+/// Max lines in the interactive grep list.
+const GREP_LIST: usize = 500;
+
+/// `:grep text` from the pager: a filterable list of matching lines. Returns false when nothing matched.
+fn grep_pick(ix: &Index, query: &str) -> Result<bool, String> {
+    let cs = query.chars().any(char::is_uppercase);
+    // a regex, or the text itself when it is not a valid one
+    let regex = index::Matcher::new(query, true, cs, false);
+    let Ok(m) = regex.or_else(|_| index::Matcher::new(query, false, cs, false)) else { return Ok(false) };
+    let hits = ix.grep(&m, None, &[], GREP_LIST);
+    if hits.is_empty() {
+        return Ok(false);
+    }
+    grep_browse(ix, query, &hits)?;
+    Ok(true)
+}
+
+/// The grep result list: Enter opens the page at the line (matches highlighted), closing it returns here.
+fn grep_browse(ix: &Index, query: &str, hits: &[index::LineHit]) -> Result<(), String> {
+    let items: Vec<(String, String)> = hits.iter().map(|h| (format!("{}:{}", h.page, h.line + 1), clip_text(&h.text, 200))).collect();
+    let more = if hits.len() >= GREP_LIST { "+" } else { "" };
+    let title = format!("grep '{}' - {}{more} lines", query.trim(), hits.len());
+    let terms = vec![pager::regex_term(query.trim())];
+    let (mut filter, mut selected) = (String::new(), 0usize);
+    while let Some(i) = pager::pick(&title, &items, &mut filter, &mut selected).map_err(|e| e.to_string())? {
+        show(ix, &hits[i].page, hits[i].line, terms.clone(), false)?;
+    }
+    Ok(())
+}
+
+fn clip_text(s: &str, max: usize) -> String {
+    if s.chars().count() > max {
+        s.chars().take(max).collect::<String>() + "…"
+    } else {
+        s.to_string()
+    }
+}
+
+fn interactive() -> bool {
+    tty() && io::stdin().is_terminal()
+}
+
+/// `pman -g text`: every line containing the text. Plain `page:line: text` when piped, a list in a terminal.
+fn grep_cmd(ix: &Index, args: &[String]) -> Result<(), String> {
+    const USAGE: &str = "usage: pman -g <regex> [-t topic|pack]... [-p page]... [-n max] [--all] [-s|-i] [-w] [-F]";
+    let (mut words, mut topic_names, mut pages) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut max, mut all, mut case, mut word, mut fixed) = (30usize, false, None, false, false);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-t" => topic_names.push(it.next().ok_or("-t needs a value")?.clone()),
+            "-p" => pages.push(it.next().ok_or("-p needs a page")?.clone()),
+            "-n" => max = it.next().ok_or("-n needs a value")?.parse().map_err(|_| "-n needs a number".to_string())?,
+            "--all" => all = true,
+            "-s" => case = Some(true),
+            "-i" => case = Some(false),
+            "-w" => word = true,
+            "-F" => fixed = true,
+            _ => words.push(a.clone()),
+        }
+    }
+    let text = words.join(" ");
+    if text.trim().is_empty() {
+        return Err(USAGE.into());
+    }
+    let topics: Option<Vec<String>> = if topic_names.is_empty() {
+        None
+    } else {
+        let reg = pack::fetch_registry_cached().ok();
+        Some(topic_names.iter().flat_map(|n| expand_topic_filter(ix, &reg, n)).collect())
+    };
+    let mut only = Vec::new();
+    for name in &pages {
+        let key = name.to_lowercase();
+        let p = ix.page(&key).or_else(|| ix.by_name(&key)).ok_or_else(|| format!("no page '{name}' (pman -f {name} finds pages)"))?;
+        only.push(p.id.clone());
+    }
+    let case_sensitive = case.unwrap_or_else(|| text.chars().any(char::is_uppercase));
+    let interactive = interactive();
+    let cap = if all { 0 } else if interactive { GREP_LIST } else { max.max(1) + 1 };
+    let matcher = index::Matcher::new(&text, !fixed, case_sensitive, word).map_err(|e| format!("{e} (-F searches for the text as it is)"))?;
+    let mut hits = ix.grep(&matcher, topics.as_deref(), &only, cap);
+    if hits.is_empty() {
+        outln!("nothing found for '{}'", text.trim());
+        return Ok(());
+    }
+    if interactive {
+        return grep_browse(ix, &text, &hits);
+    }
+    let more = !all && hits.len() > max.max(1);
+    hits.truncate(if all { hits.len() } else { max.max(1) });
+    for h in &hits {
+        outln!("{}:{}: {}", h.page, h.line + 1, clip_text(&h.text, 160));
+    }
+    if more {
+        eprintln!("pman: more matches; raise -n or use --all");
+    }
+    Ok(())
+}
+
+/// `pman -f words`: pages whose name or title match. A filterable list in a terminal, `id  title` lines when piped.
+fn find_cmd(ix: &Index, args: &[String]) -> Result<(), String> {
+    let query = args.join(" ");
+    if query.trim().is_empty() {
+        return Err("usage: pman -f <words>".into());
+    }
+    let found = ix.find_pages(&query);
+    if found.is_empty() {
+        outln!("no page matches '{}' (pman -k searches the text)", query.trim());
+        return Ok(());
+    }
+    if !interactive() {
+        for p in &found {
+            outln!("{}  {}", p.id, p.title.to_lowercase());
+        }
+        return Ok(());
+    }
+    let items: Vec<(String, String)> = found.iter().map(|p| (p.id.clone(), p.title.to_lowercase())).collect();
+    let title = format!("find '{}' - {} pages", query.trim(), items.len());
+    let (mut filter, mut selected) = (String::new(), 0usize);
+    while let Some(i) = pager::pick(&title, &items, &mut filter, &mut selected).map_err(|e| e.to_string())? {
+        show(ix, &items[i].0, 0, vec![], false)?;
     }
     Ok(())
 }

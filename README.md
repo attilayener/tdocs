@@ -9,6 +9,11 @@ pman shows documentation in your terminal, in the style of man pages. Here are s
     pman -k type guard             # search something
     pman -k proxy_pass -t nginx    # restrict to a pack/topic; -n max, --all, --by-page
     pman list c                    # pages of a topic
+    pman -g 'errdefer|@panic' -t zig   # grep: every line matching the regex (-p page, -s/-i case, -w word, -F plain text)
+    pman -f operators              # find pages by name or title
+
+In a page, keys work like vim: `5j`, `gg`/`G`, `:42`, `H`/`M`/`L`, `zt`/`zz`/`zb`, `{`/`}`, `/regex` and `?regex` (smartcase),
+`:set nu` / `:set rnu` (saved), `:grep words` (or `S`) to search every page, `:open name` (or `O`) to jump to a page, `F1` for all keys.
 
 ## Your own notes
 
