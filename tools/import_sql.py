@@ -18,9 +18,9 @@ SQLITE = "https://sqlite.org/"
 SQLITE_EXTRA = ["pragma", "datatype3", "lang_datefunc", "lang_corefunc", "lang_aggfunc", "windowfunctions", "json1",
                 "fts5", "fts3", "rtree", "withoutrowid", "foreignkeys", "lang_transaction", "isolation", "wal",
                 "optoverview", "queryplanner", "cli", "limits", "stricttables", "gencol", "partialindex",
-                "expridx", "lang_upsert", "lang_returning", "lockingv3", "sqlite", "builddir", "cmdline-opts"]
+                "expridx", "lang_upsert", "lang_returning", "lockingv3", "sqlite"]
 PG = "https://www.postgresql.org/docs/current/"
-PG_CHAPTERS = ["ddl", "dml", "queries", "datatype", "functions", "indexes", "mvcc", "perform", "sql-syntax",
+PG_CHAPTERS = ["ddl", "dml", "queries", "datatype", "functions", "indexes", "mvcc", "performance-tips", "sql-syntax",
                "textsearch", "plpgsql", "sql-commands", "app-psql", "high-availability"]
 
 

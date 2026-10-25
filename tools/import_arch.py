@@ -17,27 +17,27 @@ BASE = "https://wiki.archlinux.org/title/"
 TITLES = """
 Systemd;Systemd/Timers;Systemd/User;Systemd/Journal;Systemd-networkd;Systemd-resolved;Systemd-boot;Systemd-nspawn;
 Systemd/FAQ;Systemd-timesyncd;Cron;Journalctl;Init;Boot process;Kernel parameters;Sysctl;Kernel modules;Kernel;
-Users and groups;Sudo;Polkit;PAM;Security;Security/Fail2ban;Fail2ban;AppArmor;SELinux;Capabilities;Seccomp;Audit framework;
+Users and groups;Sudo;Polkit;PAM;Security;Fail2ban;AppArmor;SELinux;Capabilities;Firejail;Bubblewrap;Audit framework;
 OpenSSH;SSH keys;Secure Shell;Sshd;Mosh;GnuPG;Pass;OpenSSL;Certbot;Let's Encrypt;
 Uncomplicated Firewall;Iptables;Nftables;Firewalld;Network configuration;Network configuration/Ethernet;
 Network configuration/Wireless;NetworkManager;Netctl;Dnsmasq;Unbound;BIND;Domain name resolution;Hostname;
 WireGuard;OpenVPN;OpenVPN;Tcpdump;Wireshark;Nmap;Iproute2;Network bridge;Samba;NFS;Rsync;Wget;CURL;Nginx;Apache HTTP Server;
 HAProxy;PostgreSQL;MariaDB;MySQL;SQLite;Redis;Memcached;Postfix;Dovecot;OpenLDAP;Squid;Tor;
 LVM;RAID;Mdadm;Btrfs;ZFS;XFS;Ext4;File systems;Fstab;Partitioning;Parted;Fdisk;Gdisk;Dm-crypt;Dm-crypt/Encrypting an entire system;
-Dm-crypt/Device encryption;Swap;Zram;S.M.A.R.T.;Hdparm;Benchmarking;Disk cloning;Blkid;Persistent block device naming;
+Dm-crypt/Device encryption;Swap;Zram;S.M.A.R.T.;Hdparm;Benchmarking;Disk cloning;Persistent block device naming;
 Mkinitcpio;GRUB;Syslinux;Unified Extensible Firmware Interface;UEFI;Arch boot process;Arch Linux;Pacman;Pacman/Tips and tricks;
 Pacman/Rosetta;Makepkg;Arch User Repository;Mirrors;Package signing;Reflector;
-Docker;Podman;Buildah;Skopeo;LXC;LXD;Incus;Kubernetes;Kubectl;K3s;Libvirt;QEMU;KVM;VirtualBox;Vagrant;Ansible;Terraform;Cgroups;Namespaces;
-Linux Containers;Systemd-nspawn;Chroot;Cron;At;Anacron;Logrotate;Syslog-ng;Rsyslog;Logwatch;Monitoring;Prometheus;Grafana;Collectd;
-Htop;Strace;Perf;Ltrace;Gdb;Valgrind;Core dump;Debugging/Getting traces;Improving performance;Benchmarking;Power management;
+Docker;Podman;Buildah;LXC;LXD;Incus;Kubernetes;Libvirt;QEMU;KVM;VirtualBox;Vagrant;Ansible;Cgroups;
+Linux Containers;Systemd-nspawn;Chroot;Cron;At;Anacron;Logrotate;Syslog-ng;Rsyslog;Logwatch;Zabbix;Netdata;Nagios;Prometheus;Grafana;Collectd;
+Htop;Strace;Perf;GDB;Valgrind;Core dump;Debugging/Getting traces;Improving performance;Benchmarking;Power management;
 CPU frequency scaling;Cpupower;Laptop;TLP;Time;Systemd-timesyncd;Chrony;Network Time Protocol daemon;Ntp;
-Bash;Zsh;Fish;Tmux;GNU Screen;Vim;Nano;Emacs;Git;Git server;Subversion;Make;CMake;GCC;Clang;Rust;Go;Python;Node.js;Java;
-Backup programs;Borg;Restic;Duplicity;Rclone;Rdiff-backup;Synchronization and backup programs;Snapper;Timeshift;
+Bash;Zsh;Fish;Tmux;GNU Screen;Vim;Nano;Emacs;Git;Git server;Subversion;Make;GCC;Clang;Rust;Go;Python;Node.js;Java;
+Backup programs;Borg backup;Restic;Duplicity;Rclone;Synchronization and backup programs;Snapper;Timeshift;
 Bluetooth;Cups;SANE;Xorg;Wayland;Fonts;Locale;Environment variables;Default applications;XDG Base Directory;Desktop entries;
-General recommendations;System maintenance;Pacman/Pacnew and Pacsave;Migration;Mount;Udev;Udisks;Autofs;Sshfs;FUSE;Tmpfs;Procfs;
-Dbus;DBus;Cron;Systemd/Writing unit files;Environment variables;List of applications;Core utilities;GNU;Man page;Man;Info;Help:Reading;
-Network File System;Ftp;Vsftpd;ProFTPD;Nextcloud;Ntfs-3g;Exfat;Dhcpcd;Dhcp;Dhcpd;Hostapd;Avahi;Ssh;Stunnel;Port forwarding;
-Ipv6;IPv6;Netfilter;Traffic shaping;Iperf;Ethtool;Bonding;VLAN;Open vSwitch;Router;Internet sharing;NAT;
+General recommendations;System maintenance;Pacman/Pacnew and Pacsave;Migrate installation to new hardware;Mount;Udev;Udisks;Autofs;Sshfs;FUSE;Tmpfs;Procfs;
+Dbus;DBus;Cron;Environment variables;List of applications;Core utilities;GNU;Man page;Man;Info;Help:Reading;
+Network File System;Ftp;Vsftpd;ProFTPD;Nextcloud;NTFS-3G;ExFAT;Dhcpcd;Dhcpd;Hostapd;Avahi;Ssh;Stunnel;Simple stateful firewall;
+Ipv6;IPv6;Netfilter;Advanced traffic control;VLAN;Open vSwitch;Router;Internet sharing;
 """
 
 

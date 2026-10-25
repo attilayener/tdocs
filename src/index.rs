@@ -227,7 +227,7 @@ impl Index {
         }
         // several pages may document a name (kill: linux, c, cmd): prefer the fullest reference
         const RANK: [&str; 6] = ["linux", "bash", "git", "posix", "powershell", "c"];
-        let rank = |t: &str| RANK.iter().position(|r| *r == t).unwrap_or(if t == "cmd" { 99 } else { 20 });
+        let rank = |t: &str| RANK.iter().position(|r| *r == t).unwrap_or(match t { "cheat" => 100, "cmd" => 99, _ => 20 });
         self.pages
             .values()
             .filter(|p| p.aliases.iter().any(|a| a == name))

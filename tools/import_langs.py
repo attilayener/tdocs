@@ -42,7 +42,7 @@ def java():
 RUBY_CORE = """Array BasicObject Class Comparable Complex Data Dir Encoding Enumerable Enumerator Exception FalseClass File
 FileTest Float Hash Integer IO Kernel MatchData Math Method Module NilClass Numeric Object ObjectSpace Proc Process
 Random Range Rational Regexp Set Signal String Struct Symbol Thread Time TrueClass UnboundMethod Marshal Fiber
-Mutex Queue ENV GC Comparable StandardError ArgumentError TypeError NameError NoMethodError RuntimeError
+Thread::Mutex Thread::Queue ENV GC Comparable StandardError ArgumentError TypeError NameError NoMethodError RuntimeError
 StopIteration KeyError IndexError IOError ZeroDivisionError FrozenError""".split()
 
 
@@ -50,19 +50,19 @@ def ruby():
     shutil.rmtree(os.path.join(ROOT, "docs", "ruby"), ignore_errors=True)
     n = 0
     for name in dict.fromkeys(RUBY_CORE):
-        url = f"https://docs.ruby-lang.org/en/3.4/{name}.html"
+        url = f"https://docs.ruby-lang.org/en/3.4/{name.replace('::', '/')}.html"
         try:
             html = fetch(url)
         except Exception as e:  # noqa: BLE001
             print("skip", name, e)
             continue
-        text = convert(html, lambda tag, a: tag == "main", name, f"ruby.{name.lower()}", "Ruby",
+        text = convert(html, lambda tag, a: tag == "main", name, f"ruby.{name.lower().replace('::', '-')}", "Ruby",
                        skip_classes={"method-source-code", "method-click-advice", "permalink", "anchor-link"},
                        dt_headings=False)
         if len(text) < 500:
             print("thin", name)
             continue
-        write("ruby", name.lower(), text)
+        write("ruby", name.lower().replace("::", "-"), text)
         n += 1
     print("ruby classes", n)
 

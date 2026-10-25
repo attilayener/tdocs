@@ -30,6 +30,19 @@ pman pack remove notes
 - pman copies your notes into a local pack under the data directory. It never changes the source.
 - It skips hidden folders, such as `.obsidian` and `.git`.
 
+## Building the docs from source
+
+The generated packs under `docs/` are not all in git. On Linux, macOS or Windows you need Python 3.8+, git and curl:
+
+```
+python -m pip install -r tools/requirements.txt   # pyyaml, only used for the docker pack
+python tools/import_all.py --missing               # download and convert every pack that is not there yet
+python tools/import_all.py --list                  # or pick: python tools/import_all.py lua zig
+python tools/build_packs.py                        # zip the packs into dist/
+```
+
+Everything is fetched from upstream, nothing is read from your own machine. A failed import keeps the old folder.
+
 ## Sources and licenses
 
 The pman code has the MIT license.

@@ -44,6 +44,7 @@ PACKS = {
     "bash":  {"topics": ["bash"],  "desc": "bash(1) man page and the Bash Reference Manual (builtins, expansions, scripting)", "group": "scripting"},
     "powershell": {"topics": ["powershell"], "desc": "PowerShell docs (7.5 online reference) plus Get-Help for Windows PowerShell 5.1 and 7 modules (NetTCPIP, Storage, ...)", "group": "scripting"},
     "cmd":    {"topics": ["cmd"],    "desc": "tldr-pages: ~6700 command-line tools with practical examples (grep, tar, git, curl, ssh, docker...)", "group": "devops"},
+    "cheat":  {"topics": ["cheat"],  "desc": "Community cheat sheets (cheat/cheatsheets, cheat.sheets): ~800 short example pages, the content behind cheat.sh", "group": "devops"},
     "git":    {"topics": ["git"],    "desc": "Git command reference, guides and the Pro Git book"},
     "web":    {"topics": ["js", "css", "html"], "desc": "MDN: JavaScript reference and guide, CSS reference, HTML elements and attributes", "group": "frontend"},
     "sql":    {"topics": ["sqlite", "pg"], "desc": "SQLite and PostgreSQL documentation (SQL commands, functions, data types)", "group": "data"},
@@ -75,7 +76,7 @@ PACKS = {
 }
 
 GROUPS = {
-    "devops": {"desc": "Infrastructure, containers and sysadmin docs", "packs": ["docker", "k8s", "nginx", "apache", "haproxy", "prometheus", "shellcheck", "arch", "rocky", "ubuntu", "debref", "freebsd", "gnu", "linux", "cmd", "bash"]},
+    "devops": {"desc": "Infrastructure, containers and sysadmin docs", "packs": ["docker", "k8s", "nginx", "apache", "haproxy", "prometheus", "shellcheck", "arch", "rocky", "ubuntu", "debref", "freebsd", "gnu", "linux", "cmd", "cheat", "bash"]},
     "frontend": {"desc": "Browser, HTTP and web runtimes", "packs": ["web", "webapi", "node", "js", "php"]},
     "systems": {"desc": "Systems languages", "packs": ["c", "cpp", "rust", "go", "gnu", "linux"]},
     "pyall": {"desc": "Python", "packs": ["py", "python"]},

@@ -10,6 +10,7 @@ LICENSES.md
 /docs/bash/
 /docs/powershell/
 /docs/cmd/
+/docs/cheat/
 /docs/git/
 /docs/web/
 /docs/sql/
@@ -21,6 +22,24 @@ LICENSES.md
 /docs/cpp/
 /docs/tools/
 /docs/linux/
+/docs/arch/
+/docs/apache/
+/docs/csharp/
+/docs/debref/
+/docs/docker/
+/docs/freebsd/
+/docs/gnu/
+/docs/haproxy/
+/docs/k8s/
+/docs/nginx/
+/docs/node/
+/docs/prometheus/
+/docs/python/
+/docs/rocky/
+/docs/shellcheck/
+/docs/ubuntu/
+/docs/w3s/
+/docs/webapi/
 
 # ccpit
 TODO.md
