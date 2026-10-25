@@ -23,6 +23,13 @@ macro_rules! outln {
     };
 }
 
+/// A topic's own page plus its sub-pages, as "N page"/"N pages" (sub_pages excludes the topic's
+/// own page, so every topic has at least one).
+fn page_count(n: usize) -> String {
+    let total = n + 1;
+    format!("{total} page{}", if total == 1 { "" } else { "s" })
+}
+
 const USAGE: &str = "\
 pman: man-style docs for languages and tools
 
@@ -153,13 +160,11 @@ fn lookup(args: &[String]) -> Result<(), String> {
                 let mut one = Index::default();
                 one.load_pack(&pack::pack_dir(&key));
                 outln!("pack '{key}' holds these topics (pman <topic> [page]):");
-                for t in one.topics() {
-                    let n = one.sub_pages(&t).len();
-                    if n > 0 {
-                        outln!("  {t:<10} {n} pages   (pman list {t})");
-                    } else {
-                        outln!("  {t}");
-                    }
+                let topics = one.topics();
+                let w = topics.iter().map(String::len).max().unwrap_or(0).max(2);
+                for t in &topics {
+                    let n = one.sub_pages(t).len();
+                    outln!("  {t:<w$} {}   (pman list {t})", page_count(n));
                 }
                 return Ok(());
             }
@@ -611,6 +616,40 @@ fn try_install_for(key: &str) -> Result<bool, String> {
 
 // ---- list / search ---------------------------------------------------------------------------
 
+/// Which installed pack each topic came from (a pack can hold several topics, e.g. `tools` -> posix/jq/cmake/vim).
+fn topic_packs() -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    for (id, _) in pack::installed() {
+        let mut one = Index::default();
+        one.load_pack(&pack::pack_dir(&id));
+        for t in one.topics() {
+            map.entry(t).or_insert_with(|| id.clone());
+        }
+    }
+    map
+}
+
+/// Prepends a 1-based row number to each row.
+fn numbered(rows: Vec<Vec<String>>) -> Vec<Vec<String>> {
+    rows.into_iter().enumerate().map(|(i, r)| { let mut r = r; r.insert(0, (i + 1).to_string()); r }).collect()
+}
+
+/// Splits `rows` into two halves and lays them out side by side (left half, then right half),
+/// doubling the column count so a long single-column list uses the terminal's width instead of its height.
+fn side_by_side(rows: Vec<Vec<String>>) -> Vec<Vec<String>> {
+    let width = rows.first().map_or(0, Vec::len);
+    let half = rows.len().div_ceil(2);
+    let (left, right) = rows.split_at(half);
+    left.iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let mut row = l.clone();
+            row.extend(right.get(i).cloned().unwrap_or_else(|| vec![String::new(); width]));
+            row
+        })
+        .collect()
+}
+
 fn list(ix: &Index, topic: Option<&str>) {
     if ix.pages.is_empty() {
         outln!("no docs installed. try: pman pack list");
@@ -618,19 +657,19 @@ fn list(ix: &Index, topic: Option<&str>) {
     }
     match topic {
         None => {
-            for t in ix.topics() {
-                let n = ix.sub_pages(&t).len();
-                if n > 0 {
-                    outln!("  {t:<10} {n} pages");
-                } else {
-                    outln!("  {t}");
-                }
-            }
+            let packs = topic_packs();
+            let rows: Vec<Vec<String>> = ix
+                .topics()
+                .iter()
+                .map(|t| vec![t.clone(), packs.get(t).cloned().unwrap_or_default(), page_count(ix.sub_pages(t).len())])
+                .collect();
+            let headers = ["#", "TOPIC", "PACK", "PAGES"];
+            let doubled: Vec<&str> = headers.iter().chain(headers.iter()).copied().collect();
+            table("topics", &doubled, &side_by_side(numbered(rows)), 60);
         }
         Some(t) => {
-            for p in ix.sub_pages(t) {
-                outln!("  {:<18} {}", p.id, p.title.to_lowercase());
-            }
+            let rows: Vec<Vec<String>> = ix.sub_pages(t).iter().map(|p| vec![p.id.clone(), p.title.to_lowercase()]).collect();
+            table(&format!("{t} pages"), &["PAGE", "TITLE"], &rows, 60);
         }
     }
 }
@@ -1002,56 +1041,108 @@ fn expand_group_ids(reg: &pack::Registry, ids: &[String]) -> Vec<String> {
     out
 }
 
+/// Truncates to at most `max` characters, with a trailing "…" when it was cut.
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut s = s.chars().take(max.saturating_sub(1)).collect::<String>();
+    s.push('…');
+    s
+}
+
+/// Prints `rows` as a bordered table under `title`, with a colored header row when stdout is a
+/// terminal (plain borders, no color, when piped). The last column is capped at `last_col_cap`
+/// characters (truncated with "…") so one long description can't drag every row that wide.
+fn table(title: &str, headers: &[&str], rows: &[Vec<String>], last_col_cap: usize) {
+    if rows.is_empty() {
+        return;
+    }
+    let n = headers.len();
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| {
+            let mut r = r.clone();
+            if let Some(last) = r.last_mut() {
+                *last = truncate(last, last_col_cap);
+            }
+            r
+        })
+        .collect();
+    let mut w: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+    for r in &rows {
+        for i in 0..n {
+            w[i] = w[i].max(r[i].chars().count());
+        }
+    }
+    let border = |l: &str, m: &str, r: &str| {
+        let mut s = l.to_string();
+        for i in 0..n {
+            s.push_str(&"─".repeat(w[i] + 2));
+            s.push_str(if i + 1 == n { r } else { m });
+        }
+        s
+    };
+    let row = |cells: &[String]| {
+        let mut s = String::from("│");
+        for i in 0..n {
+            s.push_str(&format!(" {:<width$} │", cells[i], width = w[i]));
+        }
+        s
+    };
+    outln!("\n{title}");
+    outln!("{}", border("┌", "┬", "┐"));
+    if tty() {
+        use crossterm::style::{Attribute, Color, ResetColor, SetAttribute, SetForegroundColor};
+        let _ = crossterm::execute!(io::stdout(), SetAttribute(Attribute::Bold), SetForegroundColor(Color::Yellow));
+        outln!("{}", row(&headers.iter().map(|h| h.to_string()).collect::<Vec<_>>()));
+        let _ = crossterm::execute!(io::stdout(), SetAttribute(Attribute::Reset), ResetColor);
+    } else {
+        outln!("{}", row(&headers.iter().map(|h| h.to_string()).collect::<Vec<_>>()));
+    }
+    outln!("{}", border("├", "┼", "┤"));
+    for r in &rows {
+        outln!("{}", row(r));
+    }
+    outln!("{}", border("└", "┴", "┘"));
+}
+
 fn packs(args: &[String]) -> Result<(), String> {
     let sub = args.first().map(String::as_str).unwrap_or("list");
     match sub {
         "list" => {
             let installed = pack::installed();
-            for (id, _) in &installed {
-                if let Some(src) = pack::local_source(id) {
-                    outln!("  {id:<8} {:<18} {}", "local", src.display());
-                }
-            }
-            match pack::fetch_registry_cached() {
-                Ok(reg) => {
-                    let state = |id: &str, info: &pack::PackInfo| match pack::installed_version(id) {
-                        Some(v) if v == info.version => "[installed]".to_string(),
-                        Some(_) => "[update available]".to_string(),
-                        None => format!("{:.1} MB", info.size as f64 / 1048576.0),
+            let reg_result = pack::fetch_registry_cached();
+            let mut installed_rows: Vec<Vec<String>> = Vec::new();
+            for (id, v) in &installed {
+                let (status, desc) = if let Some(src) = pack::local_source(id) {
+                    ("local".to_string(), src.display().to_string())
+                } else {
+                    let desc = reg_result.as_ref().ok().and_then(|reg| reg.packs.get(id)).map(|i| i.desc.clone()).unwrap_or_default();
+                    let status = match &reg_result {
+                        Ok(reg) if reg.packs.get(id).is_some_and(|i| i.version != *v) => "update available".to_string(),
+                        _ => "installed".to_string(),
                     };
-                    let mut grouped: std::collections::HashSet<&str> = std::collections::HashSet::new();
-                    for (gname, g) in &reg.groups {
-                        let members: Vec<(&String, &pack::PackInfo)> =
-                            g.packs.iter().filter_map(|id| reg.packs.get(id).map(|i| (id, i))).collect();
-                        if members.is_empty() {
-                            continue;
-                        }
-                        let total_mb: f64 = members.iter().map(|(_, i)| i.size as f64 / 1048576.0).sum();
-                        outln!("@{gname} - {} ({total_mb:.1} MB total)", g.desc);
-                        for (id, info) in &members {
-                            if pack::local_source(id).is_some() {
-                                continue;
-                            }
-                            grouped.insert(id.as_str());
-                            outln!("  {id:<8} {:<20} {}", state(id, info), info.desc);
-                        }
-                    }
+                    (status, desc)
+                };
+                installed_rows.push(vec![id.clone(), status, desc]);
+            }
+            installed_rows.sort_by(|a, b| a[0].cmp(&b[0]));
+            table("installed", &["#", "PACK", "STATUS", "DESCRIPTION"], &numbered(installed_rows), 60);
+
+            match reg_result {
+                Ok(reg) => {
+                    let mut available_rows: Vec<Vec<String>> = Vec::new();
                     for (id, info) in &reg.packs {
-                        if pack::local_source(id).is_some() || grouped.contains(id.as_str()) {
+                        if pack::installed_version(id).is_some() {
                             continue;
                         }
-                        outln!("  {id:<8} {:<20} {}", state(id, info), info.desc);
+                        available_rows.push(vec![id.clone(), format!("{:.1} MB", info.size as f64 / 1048576.0), info.desc.clone()]);
                     }
+                    available_rows.sort_by(|a, b| a[0].cmp(&b[0]));
+                    table("available (pman pack install <id>)", &["#", "PACK", "SIZE", "DESCRIPTION"], &numbered(available_rows), 60);
                 }
-                Err(e) => {
-                    eprintln!("pman: {e}");
-                    for (id, v) in installed {
-                        if pack::local_source(&id).is_some() {
-                            continue;
-                        }
-                        outln!("  {id:<8} installed (v{v})");
-                    }
-                }
+                Err(e) => eprintln!("pman: {e}"),
             }
             Ok(())
         }
