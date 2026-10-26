@@ -4,7 +4,7 @@
 //! and sections.
 
 use serde::{Deserialize, Serialize};
-use std::cell::OnceCell;
+use std::sync::OnceLock;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -39,7 +39,7 @@ pub struct Page {
     pub title: String,
     pub aliases: Vec<String>,
     source: Source,
-    body: OnceCell<Body>,
+    body: OnceLock<Body>,
 }
 
 impl Page {
@@ -164,7 +164,7 @@ impl Index {
                             title: bp.title,
                             aliases: bp.aliases,
                             source: Source::Bundle { path: path.clone(), off: bp.off, len: bp.len },
-                            body: OnceCell::new(),
+                            body: OnceLock::new(),
                         },
                     );
                 }
@@ -207,7 +207,7 @@ impl Index {
         let Ok(bytes) = fs::read(path) else { return };
         let body = parse(id, &String::from_utf8_lossy(&bytes));
         let topic = id.split('.').next().unwrap_or(id).to_string();
-        let cell = OnceCell::new();
+        let cell = OnceLock::new();
         let (title, aliases) = (body.title.clone(), body.aliases.clone());
         let _ = cell.set(body);
         self.pages.insert(
@@ -495,19 +495,19 @@ impl Index {
     /// means no cap. `topics`, when given, restricts candidates to those topics.
     pub fn search_filtered(&self, query: &str, max: usize, topics: Option<&[String]>) -> Vec<Hit> {
         let tokens: Vec<String> = query.to_lowercase().split_whitespace().map(String::from).collect();
-        let mut hits: Vec<Hit> = Vec::new();
         if tokens.is_empty() {
-            return hits;
+            return Vec::new();
         }
         let joined = tokens.join(" ");
         let name_query = joined.replace(' ', "_");
-        let mut cache: HashMap<PathBuf, Vec<u8>> = HashMap::new();
         let candidates = self.candidate_pages(&tokens);
         let pages_iter: Vec<&Page> = match &candidates {
             Some(v) => v.clone(),
             None => self.pages.values().collect(),
         };
-        let mut scan = |pages: &[&Page], hits: &mut Vec<Hit>| {
+        let score_chunk = |pages: &[&Page]| -> Vec<Hit> {
+        let mut cache: HashMap<PathBuf, Vec<u8>> = HashMap::new();
+        let mut hits: Vec<Hit> = Vec::new();
         for p in pages {
             if let Some(ts) = topics {
                 if !ts.iter().any(|t| t == &p.topic) {
@@ -532,20 +532,15 @@ impl Index {
                 for i in from..to {
                     let l = &p.lower()[i];
                     for (k, tok) in tokens.iter().enumerate() {
-                        let mut at = 0;
-                        while let Some(pos) = l[at..].find(tok.as_str()) {
-                            if count[k] >= 50 {
-                                break;
-                            }
+                        if count[k] < 10 && l.contains(tok.as_str()) {
                             count[k] += 1;
                             if first_line[k].is_none() && i > from {
                                 first_line[k] = Some(i);
                             }
-                            at += pos + tok.len().max(1);
-                            if at >= l.len() {
-                                break;
-                            }
                         }
+                    }
+                    if count.iter().all(|&c| c >= 10) && first_line.iter().all(Option::is_some) {
+                        break;
                     }
                 }
                 if count.iter().any(|&c| c == 0) {
@@ -590,12 +585,31 @@ impl Index {
                 hits.push(Hit { page: p.id.clone(), section: s, line, snippet, score });
             }
         }
+        hits
         };
-        scan(&pages_iter, &mut hits);
+        // Pages are independent (each only reads/appends its own Vec<Hit>), so the scan
+        // splits across worker threads; parse() dominates cost and is pure CPU work.
+        let scan = |pages: &[&Page]| -> Vec<Hit> {
+            let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
+            if pages.len() < 64 || workers <= 1 {
+                return score_chunk(pages);
+            }
+            let chunk_size = pages.len().div_ceil(workers);
+            std::thread::scope(|s| {
+                pages
+                    .chunks(chunk_size)
+                    .map(|chunk| s.spawn(|| score_chunk(chunk)))
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .flat_map(|h| h.join().unwrap_or_default())
+                    .collect()
+            })
+        };
+        let mut hits = scan(&pages_iter);
         // Index pruning missed a mid-word substring query (e.g. "ompre"): run one full scan.
         if hits.is_empty() && candidates.is_some() && tokens.iter().any(|t| t.chars().any(|c| !c.is_alphanumeric() && c != '_')) {
             let all: Vec<&Page> = self.pages.values().collect();
-            scan(&all, &mut hits);
+            hits = scan(&all);
         }
         hits.sort_by(|a, b| b.score.cmp(&a.score));
         if max > 0 {
