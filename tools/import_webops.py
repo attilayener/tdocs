@@ -8,7 +8,7 @@
     haproxy  HAProxy configuration and management manuals, from the source tree (GPL-2.0)
     debref   Debian Reference (GPL-2+): packages, networking, system tips, data management
     freebsd  FreeBSD Handbook (BSD-2-Clause), one big page with every chapter as a section
-Pages are <pack>.<name>: pman nginx ngx_http_proxy_module proxy_pass, pman haproxy configuration."""
+Pages are <pack>.<name>: tdocs nginx ngx_http_proxy_module proxy_pass, tdocs haproxy configuration."""
 import os
 import re
 import shutil
@@ -114,8 +114,8 @@ def plain_manual(raw, pid, title):
     """HAProxy-style text: numbered section titles underlined with dashes."""
     lines = raw.replace("\r\n", "\n").split("\n")
     head = f"{pid.upper()}(1)"
-    pad = max(2, 80 - len(head) * 2 - len("Sandbox manual"))
-    out = [f"{head}{' ' * (pad // 2)}Sandbox manual{' ' * (pad - pad // 2)}{head}", "",
+    pad = max(2, 80 - len(head) * 2 - len("tdocs manual"))
+    out = [f"{head}{' ' * (pad // 2)}tdocs manual{' ' * (pad - pad // 2)}{head}", "",
            IND + "NAME", "", IND + f"{pid} - {title}", ""]
     i = 0
     while i < len(lines):

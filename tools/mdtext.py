@@ -1,4 +1,4 @@
-"""Markdown -> pman page text (stdlib only), for docs published as markdown (PowerShell-Docs)."""
+"""Markdown -> tdocs page text (stdlib only), for docs published as markdown (PowerShell-Docs)."""
 import re
 
 from htmltext import IND, heading_text
@@ -41,8 +41,8 @@ def convert(src, pid, label, title=None, name_line=None):
     meta, body = parse_front_matter(src)
     out = []
     h = f"{pid.upper()}(1)"
-    pad = max(2, 80 - len(h) * 2 - len("Sandbox manual"))
-    out.append(f"{h}{' ' * (pad // 2)}Sandbox manual{' ' * (pad - pad // 2)}{h}")
+    pad = max(2, 80 - len(h) * 2 - len("tdocs manual"))
+    out.append(f"{h}{' ' * (pad // 2)}tdocs manual{' ' * (pad - pad // 2)}{h}")
     out.append("")
     if name_line:
         out += [IND + "NAME", "", IND + name_line, ""]

@@ -3,7 +3,7 @@ sections 2-7) plus the section 1/8 pages of the usual command-line packages (cor
 sed, systemd...). Downloads the .deb files from deb.debian.org into .cache/debs/.
 
 A name that exists in several sections gets the lowest section (kill = kill(1)); the others get a suffix
-(kill-2). `pman linux <name>` or just `pman <name>` opens it."""
+(kill-2). `tdocs linux <name>` or just `tdocs <name>` opens it."""
 import gzip
 import io
 import lzma

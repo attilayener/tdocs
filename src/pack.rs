@@ -13,8 +13,8 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-/// Default registry; override with `PMAN_REGISTRY` (a URL or a local file path).
-pub const DEFAULT_REGISTRY: &str = "https://github.com/tung1883/pman/releases/latest/download/registry.json";
+/// Default registry; override with `TDOCS_REGISTRY` (a URL or a local file path).
+pub const DEFAULT_REGISTRY: &str = "https://github.com/tung1883/tdocs/releases/latest/download/registry.json";
 const STALE_PART: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 #[derive(Deserialize, Clone)]
@@ -43,6 +43,8 @@ pub struct PackInfo {
 
 #[derive(Deserialize, Clone)]
 pub struct GroupInfo {
+    /// part of the registry format; not shown anywhere yet
+    #[allow(dead_code)]
     #[serde(default)]
     pub desc: String,
     pub packs: Vec<String>,
@@ -55,11 +57,28 @@ pub struct Registry {
     pub groups: BTreeMap<String, GroupInfo>,
 }
 
+/// `TDOCS_<name>`, else `PMAN_<name>`: what the tool read before it was renamed. Hosts that embed it
+/// may still set the old names.
+pub fn env_var(name: &str) -> Option<String> {
+    ["TDOCS_", "PMAN_"].iter().find_map(|prefix| std::env::var(format!("{prefix}{name}")).ok())
+}
+
+/// `tdocs` in `base`, unless only the folder from before the rename is there: installed packs stay put.
+fn data_dir_in(base: &std::path::Path) -> PathBuf {
+    let new = base.join("tdocs");
+    let old = base.join("pman");
+    if !new.exists() && old.exists() {
+        old
+    } else {
+        new
+    }
+}
+
 pub fn data_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("PMAN_HOME") {
+    if let Some(p) = env_var("HOME") {
         return PathBuf::from(p);
     }
-    dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("pman")
+    data_dir_in(&dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")))
 }
 
 pub fn packs_dir() -> PathBuf {
@@ -89,7 +108,7 @@ pub fn installed() -> Vec<(String, u32)> {
     out
 }
 
-/// A local pack (made by `pman add`) records where it came from in `.source`.
+/// A local pack (made by `tdocs add`) records where it came from in `.source`.
 pub fn local_source(id: &str) -> Option<PathBuf> {
     let s = fs::read_to_string(pack_dir(id).join(".source")).ok()?;
     Some(PathBuf::from(s.trim()))
@@ -109,7 +128,7 @@ fn newest_mtime(path: &Path) -> Option<SystemTime> {
     best
 }
 
-/// Whether `src` has changed since `id` was last imported from it: `pman pack update` reconverts a
+/// Whether `src` has changed since `id` was last imported from it: `tdocs pack update` reconverts a
 /// local pack's markdown on every run otherwise, which is pure waste (and slow for large sources)
 /// when nothing changed. Unable to tell either mtime -> stale, so the caller re-imports to be safe.
 pub fn local_source_stale(id: &str, src: &Path) -> bool {
@@ -120,8 +139,16 @@ pub fn local_source_stale(id: &str, src: &Path) -> bool {
     }
 }
 
-/// Imports a .md file or folder of them as the local pack `name`, replacing an earlier import.
+/// Imports a .md/.html/.pdf file or folder of them as the local pack `name`, replacing an
+/// earlier import.
 pub fn add_local(name: &str, src: &Path) -> Result<usize, String> {
+    add_local_as(name, src, None)
+}
+
+/// Like `add_local`, but records `source_override` (e.g. the original URL) in `.source` instead
+/// of canonicalizing `src` -- used when `src` is a downloaded temp file standing in for `src`'s
+/// real, non-filesystem origin.
+pub(crate) fn add_local_as(name: &str, src: &Path, source_override: Option<&str>) -> Result<usize, String> {
     let root = packs_dir();
     let tmp = root.join(format!("{name}.tmp"));
     let _ = fs::remove_dir_all(&tmp);
@@ -140,10 +167,10 @@ pub fn add_local(name: &str, src: &Path) -> Result<usize, String> {
         }
         count
     } else {
-        let notes = crate::md::convert_source(src, name);
-        if notes.is_empty() {
-            return Err(format!("no .md files in {}", src.display()));
-        }
+        let notes = match crate::md::convert_source(src, name) {
+            Ok(notes) => notes,
+            Err(e) => return Err(e),
+        };
         let man = tmp.join("man");
         fs::create_dir_all(&man).map_err(|e| e.to_string())?;
         for n in &notes {
@@ -156,9 +183,11 @@ pub fn add_local(name: &str, src: &Path) -> Result<usize, String> {
         notes.len()
     };
     crate::index::build_bundle(&tmp).map_err(|e| e.to_string())?;
-    let abs = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
-    let abs = abs.to_string_lossy().to_string();
-    let abs = abs.strip_prefix("\\\\?\\").unwrap_or(&abs).to_string();
+    let abs = source_override.map(str::to_string).unwrap_or_else(|| {
+        let abs = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+        let abs = abs.to_string_lossy().to_string();
+        abs.strip_prefix("\\\\?\\").unwrap_or(&abs).to_string()
+    });
     fs::write(tmp.join(".source"), abs).map_err(|e| e.to_string())?;
     fs::write(tmp.join(".version"), "0").map_err(|e| e.to_string())?;
     let dest = pack_dir(name);
@@ -191,12 +220,12 @@ pub fn remove(id: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn is_url(s: &str) -> bool {
+pub(crate) fn is_url(s: &str) -> bool {
     s.starts_with("http://") || s.starts_with("https://")
 }
 
 pub fn registry_source() -> String {
-    std::env::var("PMAN_REGISTRY").unwrap_or_else(|_| DEFAULT_REGISTRY.to_string())
+    env_var("REGISTRY").unwrap_or_else(|| DEFAULT_REGISTRY.to_string())
 }
 
 fn registry_text() -> Result<String, String> {
@@ -356,6 +385,72 @@ fn http_open(_url: &str, _have: u64) -> Result<(Box<dyn Read>, bool), String> {
     Err("this build has no network support; the host app downloads packs".into())
 }
 
+/// Fetches `url` in full, returning its `Content-Type` (empty if absent) and body. One-shot:
+/// unlike `http_open`, no resume/Range support, since `tdocs add <url>` fetches a single page.
+#[cfg(feature = "net")]
+fn http_fetch(url: &str) -> Result<(String, Vec<u8>), String> {
+    let resp = ureq::get(url).timeout(Duration::from_secs(60)).call().map_err(|e| match e {
+        ureq::Error::Status(404, _) => "not found (HTTP 404)".to_string(),
+        ureq::Error::Status(c, _) => format!("server error (HTTP {c})"),
+        _ => format!("cannot reach {url} ({e})"),
+    })?;
+    let content_type = resp.header("Content-Type").unwrap_or("").to_string();
+    let mut body = Vec::new();
+    resp.into_reader().read_to_end(&mut body).map_err(|e| e.to_string())?;
+    Ok((content_type, body))
+}
+
+#[cfg(not(feature = "net"))]
+fn http_fetch(_url: &str) -> Result<(String, Vec<u8>), String> {
+    Err("this build has no network support; the host app downloads packs".into())
+}
+
+/// Picks `html`/`htm`/`pdf` from the URL's own path suffix first (cheap, deterministic), else
+/// sniffs the `Content-Type` header; defaults to `html` (most extensionless URLs serve pages).
+fn guess_ext(url: &str, content_type: &str) -> &'static str {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    if let Some(dot) = path.rfind('.') {
+        match path[dot + 1..].to_ascii_lowercase().as_str() {
+            "htm" => return "htm",
+            "html" => return "html",
+            "pdf" => return "pdf",
+            _ => {}
+        }
+    }
+    if content_type.to_ascii_lowercase().contains("pdf") {
+        "pdf"
+    } else {
+        "html"
+    }
+}
+
+/// Fetches `url` to a temp file under `packs_dir()`, named with the guessed extension so the
+/// usual extension-based dispatch (`md::find_files`/`convert_source`) picks it up unmodified.
+/// The returned guard removes the file when dropped, on success or error alike.
+pub(crate) struct TempDownload(PathBuf);
+
+impl Drop for TempDownload {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+impl std::ops::Deref for TempDownload {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+pub(crate) fn fetch_to_temp(url: &str) -> Result<TempDownload, String> {
+    let (content_type, body) = http_fetch(url)?;
+    let ext = guess_ext(url, &content_type);
+    let path = packs_dir().join(format!("add-download-{}.{ext}", std::process::id()));
+    fs::create_dir_all(packs_dir()).map_err(|e| e.to_string())?;
+    fs::write(&path, &body).map_err(|e| e.to_string())?;
+    Ok(TempDownload(path))
+}
+
 fn download(url: &str, part: &Path, have: u64, total: u64, quiet: bool) -> Result<(), String> {
     let mut out_file;
     let mut reader: Box<dyn Read>;
@@ -434,4 +529,22 @@ pub fn sha256_file(path: &Path) -> io::Result<String> {
         h.update(&buf[..n]);
     }
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::*;
+
+    #[test]
+    fn packs_installed_under_the_old_name_are_still_found() {
+        let base = std::env::temp_dir().join(format!("tdocs-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        assert_eq!(data_dir_in(&base), base.join("tdocs"), "a fresh install");
+        std::fs::create_dir_all(base.join("pman")).unwrap();
+        assert_eq!(data_dir_in(&base), base.join("pman"), "only old data");
+        std::fs::create_dir_all(base.join("tdocs")).unwrap();
+        assert_eq!(data_dir_in(&base), base.join("tdocs"), "both");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 }

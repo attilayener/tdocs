@@ -2,7 +2,7 @@
 
 PERSONAL USE ONLY. W3Schools content is copyrighted and its terms do not allow redistribution, so this pack is
 never added to build_packs.py / the public release. Run it yourself; it fetches politely (cached in .cache/,
-resumable) and writes a zip you install on your own machine with `pman add dist-local/w3s.zip`.
+resumable) and writes a zip you install on your own machine with `tdocs add dist-local/w3s.zip`.
 
     python tools/import_w3s.py            all tutorials and references
     python tools/import_w3s.py html css   only these (seed directory names)
@@ -181,7 +181,7 @@ def main():
             title = next((l.strip() for l in texts[pid].split("\n")[1:] if l.strip()), pid)
             rows.append(f"        * w3s.{pid}  {title.title()}")
         head = f"{toc.upper()}(1)"
-        texts[toc] = (f"{head:<30}Sandbox manual{head:>30}\n\n       {name.upper()} CONTENTS\n\n" + "\n".join(rows)
+        texts[toc] = (f"{head:<30}tdocs manual{head:>30}\n\n       {name.upper()} CONTENTS\n\n" + "\n".join(rows)
                       + "\n\nW3Schools manual                        bundled documentation\n")
     for pid in [p for p in texts if not p.endswith("_contents") or p in menu]:
         nav = []

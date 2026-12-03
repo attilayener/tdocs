@@ -1,10 +1,10 @@
 """Previous/Next/Contents footers, generalised from import_w3s.py's `add_nav` (which hard-codes
 `w3s.`). An importer calls `add_nav` once it knows a tutorial/book's ordered page ids, and
-`contents_page` to build the page `pman c` (the pager's `c` key) jumps to.
+`contents_page` to build the page `tdocs c` (the pager's `c` key) jumps to.
 
 The pager (src/pager.rs) binds `[`/Left, `]`/Right and `c` to the `Previous:`/`Next:`/`Contents:`
 labels in a page's last 12 lines, looked up by fully qualified page id -- nothing pack-specific is
-hard-coded in Rust. `pman list <pack>_contents>` or `pman <pack> <name>_contents` opens a contents
+hard-coded in Rust. `tdocs list <pack>_contents>` or `tdocs <pack> <name>_contents` opens a contents
 page directly; in a terminal it is shown as a filterable list (main.rs::contents).
 """
 
@@ -26,6 +26,6 @@ def contents_page(pack, name, entries):
     pid = f"{name}_contents"
     head = f"{pack.upper()}.{pid.upper()}(1)"
     rows = [f"       * {pack}.{i}  {t}" for i, t in entries]
-    header = f"{head:<30}Sandbox manual{head:>30}"
+    header = f"{head:<30}tdocs manual{head:>30}"
     text = f"{header}\n\n       {name.upper()} CONTENTS\n\n" + "\n".join(rows) + "\n"
     return pid, text

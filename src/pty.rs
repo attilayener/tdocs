@@ -1,4 +1,4 @@
-//! `pman --pty-host COLS ROWS [args...]`: runs pman itself on a pseudo terminal and relays it over
+//! `tdocs --pty-host COLS ROWS [args...]`: runs tdocs itself on a pseudo terminal and relays it over
 //! stdin/stdout, for hosts that cannot create a pty themselves (the Android app).
 //!
 //! Host stdin carries frames: a type byte (0 = keyboard bytes, 1 = resize), a big-endian u16 length,
@@ -23,13 +23,13 @@ pub fn host(cols: u16, rows: u16, args: &[String]) -> i32 {
     let mut master: libc::c_int = 0;
     let pid = unsafe { libc::forkpty(&mut master, std::ptr::null_mut(), std::ptr::null_mut(), &ws as *const _ as *mut _) };
     if pid < 0 {
-        eprintln!("pman: cannot open a pty");
+        eprintln!("tdocs: cannot open a pty");
         return 1;
     }
     if pid == 0 {
-        let exe = std::env::current_exe().unwrap_or_else(|_| "pman".into());
+        let exe = std::env::current_exe().unwrap_or_else(|_| "tdocs".into());
         let err = Command::new(exe).args(args).env("TERM", "xterm-256color").exec();
-        eprintln!("pman: cannot start: {err}");
+        eprintln!("tdocs: cannot start: {err}");
         unsafe { libc::_exit(127) };
     }
 

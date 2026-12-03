@@ -24,7 +24,7 @@ def get(url, name):
     f = os.path.join(CACHE, name)
     if not os.path.exists(f):
         print("downloading", url)
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 pman-docs-import"})
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 tdocs-docs-import"})
         with urllib.request.urlopen(req, timeout=120) as r, open(f, "wb") as o:
             shutil.copyfileobj(r, o)
     return f

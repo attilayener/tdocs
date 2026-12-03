@@ -1,5 +1,5 @@
-//! The `pman>` prompt (`pman --repl`): a small line editor with history and tab completion, for
-//! hosts that give pman a terminal but no shell (the phone).
+//! The `tdocs>` prompt (`tdocs --repl`): a small line editor with history and tab completion, for
+//! hosts that give tdocs a terminal but no shell (the phone).
 
 use crossterm::{
     cursor,

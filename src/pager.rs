@@ -14,6 +14,16 @@ use crossterm::{
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
+use std::time::Duration;
+
+/// One screen update, collected before it is sent.
+type Frame = Vec<u8>;
+
+fn present(frame: &[u8]) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    out.write_all(frame)?;
+    out.flush()
+}
 
 /// Marks a search term as a regular expression (see `regex_term`).
 const REGEX_MARK: char = '\u{1}';
@@ -70,7 +80,7 @@ const HELP: &[&str] = &[
     "scroll    space f  page down   b  page up   d u  half page   zt zz zb  cursor line to top/middle/bottom",
     "search    /text  forward   ?text  backward   n N  next/previous   up/down in the prompt  history",
     "          the text is a regex (a\\.b, ^foo, x|y, \\bword\\b); lower-case ignores case, a capital makes it exact",
-    "pman      :grep regex  search every installed page (S)     :open name  jump to a page (O)",
+    "tdocs      :grep regex  search every installed page (S)     :open name  jump to a page (O)",
     "          [ ] or left/right  previous/next page   c  contents   t  sections",
     "view      :set nu  :set rnu  line numbers (also nonu, nornu, nu!, rnu!; saved)",
     "other     :help or F1  this screen     q or :q  quit",
@@ -140,6 +150,8 @@ struct Pager<'a> {
     top: usize,
     /// cursor, as a logical line of the page
     cursor: usize,
+    /// (line, wrapped row within it) the arrows reached; ignored once the cursor is on another line
+    sub: (usize, usize),
     /// pending vim-style prefix: count typed so far (0 = none), and a waiting `g` / `z`
     count: usize,
     pend_g: bool,
@@ -191,6 +203,7 @@ pub fn run(page: &Page, start_line: usize, terms: Vec<String>, note: &str) -> io
         row_of_line: Vec::new(),
         top: 0,
         cursor: start_line,
+        sub: (usize::MAX, 0),
         count: 0,
         pend_g: false,
         pend_z: false,
@@ -220,18 +233,24 @@ pub fn run(page: &Page, start_line: usize, terms: Vec<String>, note: &str) -> io
     p.clamp();
     loop {
         p.draw()?;
-        match event::read()? {
-            Event::Resize(w, h) => {
-                p.width = w as usize;
-                p.height = h as usize;
-                p.relayout();
-            }
-            Event::Key(k) if k.kind != KeyEventKind::Release => {
-                if p.key(k) {
-                    return Ok(p.go.take());
+        // A held arrow key repeats faster than a slow terminal repaints. Applying every waiting event
+        // before the next frame keeps the view in step with the keyboard instead of trailing behind it.
+        let mut next = Some(event::read()?);
+        while let Some(ev) = next {
+            match ev {
+                Event::Resize(w, h) => {
+                    p.width = w as usize;
+                    p.height = h as usize;
+                    p.relayout();
                 }
+                Event::Key(k) if k.kind != KeyEventKind::Release => {
+                    if p.key(k) {
+                        return Ok(p.go.take());
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+            next = if event::poll(Duration::ZERO)? { Some(event::read()?) } else { None };
         }
     }
 }
@@ -264,14 +283,36 @@ impl<'a> Pager<'a> {
         self.page.lines().len().saturating_sub(1)
     }
 
-    /// First display row of the cursor line.
+    /// Display row of the cursor: the first row of its line, or the wrapped row the arrows reached.
     fn cur_row(&self) -> usize {
-        self.row_of_line.get(self.cursor).copied().unwrap_or(0)
+        let Some(&first) = self.row_of_line.get(self.cursor) else { return 0 };
+        if self.sub.0 != self.cursor {
+            return first;
+        }
+        let end = self.row_of_line.get(self.cursor + 1).copied().unwrap_or(self.rows.len());
+        first + self.sub.1.min(end.saturating_sub(first + 1))
     }
 
     /// Moves the cursor to a logical line and scrolls just enough to show it.
     fn set_cursor(&mut self, line: usize) {
         self.cursor = line.min(self.last_line());
+        self.sub = (usize::MAX, 0);
+        self.follow();
+    }
+
+    /// Moves by screen rows, so passing a long wrapped line scrolls as evenly as passing short ones.
+    fn step_rows(&mut self, delta: isize) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let row = (self.cur_row() as isize + delta).clamp(0, self.rows.len() as isize - 1) as usize;
+        self.cursor = self.rows[row].line;
+        self.sub = (self.cursor, row - self.row_of_line[self.cursor]);
+        self.follow();
+    }
+
+    /// Scrolls just enough to keep the cursor row inside the margin.
+    fn follow(&mut self) {
         let (r, body) = (self.cur_row(), self.body_height());
         let so = self.scrolloff();
         if r < self.top + so {
@@ -640,8 +681,10 @@ impl<'a> Pager<'a> {
             KeyCode::Char('c') if ctrl => return true,
             KeyCode::Char('e') if ctrl => self.scroll_view(n as isize),
             KeyCode::Char('y') if ctrl => self.scroll_view(-(n as isize)),
-            KeyCode::Down | KeyCode::Char('j') | KeyCode::Enter => self.set_cursor(self.cursor + n),
-            KeyCode::Up | KeyCode::Char('k') => self.set_cursor(self.cursor.saturating_sub(n)),
+            KeyCode::Down => self.step_rows(n as isize),
+            KeyCode::Up => self.step_rows(-(n as isize)),
+            KeyCode::Char('j') | KeyCode::Enter => self.set_cursor(self.cursor + n),
+            KeyCode::Char('k') => self.set_cursor(self.cursor.saturating_sub(n)),
             KeyCode::PageDown | KeyCode::Char(' ') | KeyCode::Char('f') => self.scroll(page.saturating_sub(1) as isize),
             KeyCode::PageUp | KeyCode::Char('b') => self.scroll(-(page.saturating_sub(1) as isize)),
             KeyCode::Char('d') => self.scroll((page / 2) as isize),
@@ -737,7 +780,7 @@ impl<'a> Pager<'a> {
     }
 
     fn draw(&self) -> io::Result<()> {
-        let mut out = io::stdout();
+        let mut out = Frame::new();
         queue!(out, terminal::BeginSynchronizedUpdate, cursor::MoveTo(0, 0))?;
         let body = self.body_height();
         let gw = self.gutter_width();
@@ -771,7 +814,7 @@ impl<'a> Pager<'a> {
                     let text: String = row.text.chars().take(self.width.saturating_sub(gw + 1)).collect();
                     queue!(out, SetAttribute(Attribute::Reverse), Print(pad(&text, self.width.saturating_sub(gw))), SetAttribute(Attribute::Reset))?;
                 } else {
-                    let on_cursor = row.line == self.cursor && matches!(self.mode, Mode::Normal | Mode::Command(_) | Mode::Search(_));
+                    let on_cursor = ri == self.cur_row() && matches!(self.mode, Mode::Normal | Mode::Command(_) | Mode::Search(_));
                     self.draw_row(&mut out, ri, row, on_cursor.then_some(gw))?;
                 }
                 queue!(out, terminal::Clear(ClearType::UntilNewLine))?;
@@ -795,11 +838,11 @@ impl<'a> Pager<'a> {
             }
         }
         queue!(out, terminal::EndSynchronizedUpdate)?;
-        out.flush()
+        present(&out)
     }
 
     /// Line number for display row `ri`: absolute, relative to the cursor, or both (cursor line absolute).
-    fn draw_gutter(&self, out: &mut io::Stdout, ri: usize, row: &Row, gw: usize) -> io::Result<()> {
+    fn draw_gutter(&self, out: &mut Frame, ri: usize, row: &Row, gw: usize) -> io::Result<()> {
         let w = gw - 1;
         if self.row_of_line.get(row.line) != Some(&ri) {
             return queue!(out, Print(" ".repeat(gw)));
@@ -818,7 +861,7 @@ impl<'a> Pager<'a> {
         }
     }
 
-    fn draw_toc(&self, out: &mut io::Stdout, sel: usize, body: usize) -> io::Result<()> {
+    fn draw_toc(&self, out: &mut Frame, sel: usize, body: usize) -> io::Result<()> {
         let n = self.page.sections().len();
         let start = if sel >= body { sel + 1 - body } else { 0 };
         for y in 0..body {
@@ -840,7 +883,7 @@ impl<'a> Pager<'a> {
     }
 
     /// `cursor_gutter` is `Some(gutter width)` on the cursor line, which gets a full-width background.
-    fn draw_row(&self, out: &mut io::Stdout, ri: usize, row: &Row, cursor_gutter: Option<usize>) -> io::Result<()> {
+    fn draw_row(&self, out: &mut Frame, ri: usize, row: &Row, cursor_gutter: Option<usize>) -> io::Result<()> {
         let cursor_bg = Color::AnsiValue(237);
         let chars: Vec<char> = row.text.chars().collect();
         // highlight ranges on this row
@@ -1069,15 +1112,16 @@ fn filtered(items: &[(String, String)], filter: &str) -> Vec<usize> {
 
 #[allow(clippy::too_many_arguments)]
 fn draw_pick(title: &str, items: &[(String, String)], shown: &[usize], filter: &str, cur: usize, top: usize, w: usize, h: usize) -> io::Result<()> {
-    let mut out = io::stdout();
-    queue!(out, cursor::Hide, cursor::MoveTo(0, 0), terminal::Clear(ClearType::All))?;
-    queue!(out, SetAttribute(Attribute::Bold), SetForegroundColor(Color::Yellow), Print(clip(title, w)), SetAttribute(Attribute::Reset), ResetColor)?;
-    queue!(out, cursor::MoveTo(0, 1), Print(format!("filter: {filter}")))?;
+    let mut out = Frame::new();
+    queue!(out, terminal::BeginSynchronizedUpdate, cursor::Hide, cursor::MoveTo(0, 0))?;
+    queue!(out, SetAttribute(Attribute::Bold), SetForegroundColor(Color::Yellow), Print(clip(title, w)), SetAttribute(Attribute::Reset), ResetColor, terminal::Clear(ClearType::UntilNewLine))?;
+    queue!(out, cursor::MoveTo(0, 1), Print(format!("filter: {filter}")), terminal::Clear(ClearType::UntilNewLine))?;
     let rows = h.saturating_sub(3).max(1);
     // one id column for the whole list: as wide as the longest id, but never more than ~45% of the screen
     let col = items.iter().map(|(id, _)| id.chars().count()).max().unwrap_or(10).min(w * 45 / 100).max(8);
     for y in 0..rows {
-        let Some(&i) = shown.get(top + y) else { break };
+        queue!(out, cursor::MoveTo(0, (y + 2) as u16), terminal::Clear(ClearType::UntilNewLine))?;
+        let Some(&i) = shown.get(top + y) else { continue };
         let (id, desc) = &items[i];
         let id: String = if id.chars().count() > col {
             id.chars().take(col - 1).chain(std::iter::once('…')).collect()
@@ -1096,8 +1140,8 @@ fn draw_pick(title: &str, items: &[(String, String)], shown: &[usize], filter: &
     queue!(out, cursor::MoveTo(0, (h - 1) as u16), SetAttribute(Attribute::Reverse), Print(pad(&clip(&status, w), w)), SetAttribute(Attribute::Reset))?;
     // show the text cursor after the filter text
     let cx = ("filter: ".len() + filter.chars().count()).min(w.saturating_sub(1));
-    queue!(out, cursor::MoveTo(cx as u16, 1), cursor::Show)?;
-    out.flush()
+    queue!(out, cursor::MoveTo(cx as u16, 1), cursor::Show, terminal::EndSynchronizedUpdate)?;
+    present(&out)
 }
 
 fn clip(s: &str, w: usize) -> String {
@@ -1107,4 +1151,57 @@ fn clip(s: &str, w: usize) -> String {
 fn pad(s: &str, w: usize) -> String {
     let n = s.chars().count();
     if n + 1 >= w { s.to_string() } else { format!("{s}{}", " ".repeat(w - 1 - n)) }
+}
+
+#[cfg(test)]
+mod row_tests {
+    use super::*;
+
+    #[test]
+    fn arrows_step_through_a_wrapped_line_one_screen_row_at_a_time() {
+        let dir = std::env::temp_dir().join(format!("tdocs-rows-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let long = "word ".repeat(60);
+        let body: String = (0..40).map(|i| if i == 20 { format!("{long}\n\n") } else { format!("line{i}\n\n") }).collect();
+        std::fs::write(dir.join("t.txt"), format!("T(1)   tdocs manual   T(1)\n\nNAME\n\n{body}")).unwrap();
+        let mut index = crate::index::Index::default();
+        index.scan(&dir);
+        let mut p = Pager {
+            page: index.page("t").unwrap(),
+            rows: Vec::new(),
+            row_of_line: Vec::new(),
+            top: 0,
+            cursor: 0,
+            sub: (usize::MAX, 0),
+            count: 0,
+            pend_g: false,
+            pend_z: false,
+            width: 40,
+            height: 12,
+            terms: Vec::new(),
+            matches: Vec::new(),
+            current: None,
+            mode: Mode::Normal,
+            note: String::new(),
+            go: None,
+            regex: None,
+            search_fwd: true,
+            case_sensitive: false,
+            hist_pos: usize::MAX,
+        };
+        p.layout();
+        assert!(p.rows.len() > p.page.lines().len() + 3, "the long line wraps");
+        let mut last_top = p.top;
+        for expected in 1..p.rows.len() {
+            p.step_rows(1);
+            assert_eq!(p.cur_row(), expected);
+            assert!(p.top - last_top <= 1, "the view moved {} rows at once", p.top - last_top);
+            last_top = p.top;
+        }
+        for expected in (0..p.rows.len() - 1).rev() {
+            p.step_rows(-1);
+            assert_eq!(p.cur_row(), expected);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

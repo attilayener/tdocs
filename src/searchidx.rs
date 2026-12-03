@@ -1,6 +1,6 @@
-//! `search.idx`: a per-pack inverted index used to narrow `pman -k` to candidate pages before the
+//! `search.idx`: a per-pack inverted index used to narrow `tdocs -k` to candidate pages before the
 //! existing scorer (`index.rs::search`) parses and ranks them. Absent or unreadable -> callers fall
-//! back to the old full scan, so old installs, `pman add` packs, `PMAN_DOCS` dirs and the Java
+//! back to the old full scan, so old installs, `tdocs add` packs, `TDOCS_DOCS` dirs and the Java
 //! Android reader (which never looks at this file) keep working unchanged.
 //!
 //! Layout (little endian):
@@ -367,7 +367,7 @@ mod tests {
             b.add(i as u32, text);
         }
         let n = N.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("pman_test_{}_{n}.idx", std::process::id()));
+        let path = std::env::temp_dir().join(format!("tdocs_test_{}_{n}.idx", std::process::id()));
         b.write(&path).unwrap();
         let r = Reader::open(&path).unwrap();
         let _ = fs::remove_file(&path);
@@ -403,7 +403,7 @@ mod tests {
 
     #[test]
     fn fallback_when_file_missing_or_corrupt() {
-        let path = std::env::temp_dir().join(format!("pman_test_missing_{}_{}.idx", std::process::id(), std::line!()));
+        let path = std::env::temp_dir().join(format!("tdocs_test_missing_{}_{}.idx", std::process::id(), std::line!()));
         let _ = fs::remove_file(&path);
         assert!(Reader::open(&path).is_none());
         fs::write(&path, b"not an index").unwrap();

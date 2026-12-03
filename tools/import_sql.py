@@ -30,7 +30,7 @@ def fetch(url):
     if os.path.exists(f):
         return open(f, encoding="utf-8").read()
     # curl: python's bundled CA store rejects some of these sites' certificate chains
-    html = subprocess.run(["curl", "-sSL", "--fail", "-m", "90", "-A", "Mozilla/5.0 pman-docs-import", url],
+    html = subprocess.run(["curl", "-sSL", "--fail", "-m", "90", "-A", "Mozilla/5.0 tdocs-docs-import", url],
                           capture_output=True, check=True).stdout.decode("utf-8", "replace")
     open(f, "w", encoding="utf-8").write(html)
     time.sleep(0.25)

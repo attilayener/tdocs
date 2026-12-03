@@ -1,7 +1,7 @@
 """Builds docs/node/ from the Node.js API documentation (nodejs/node, doc/api/*.md, MIT).
 Needs git + network (sparse clone into .cache/node).
 
-Pages: node.fs, node.http, node.path, ... one per module (`pman node fs readFile`)."""
+Pages: node.fs, node.http, node.path, ... one per module (`tdocs node fs readFile`)."""
 import os
 import re
 import shutil

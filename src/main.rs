@@ -1,10 +1,12 @@
-//! pman: read man-style docs for any language or tool in the terminal. Docs come as packs
-//! (`pman pack install c`); `pman -k words` searches every installed pack.
+//! tdocs: read man-style docs for any language or tool in the terminal. Docs come as packs
+//! (`tdocs pack install c`); `tdocs -k words` searches every installed pack.
 
 mod host;
+mod html;
 mod index;
 mod md;
 mod pack;
+mod pdf;
 mod pager;
 use pager::Nav;
 mod repl;
@@ -31,39 +33,40 @@ fn page_count(n: usize) -> String {
 }
 
 const USAGE: &str = "\
-pman: man-style docs for languages and tools
+tdocs: man-style docs for languages and tools
 
 usage:
-  pman <topic> [section...]    open a page or jump to a section
-  pman <function>              open the page that documents it (pman sprintf)
-  pman -k <words> [-t topic|pack]... [-n max] [--all] [--by-page]
+  tdocs <topic> [section...]    open a page or jump to a section
+  tdocs <function>              open the page that documents it (tdocs sprintf)
+  tdocs -k <words> [-t topic|pack]... [-n max] [--all] [--by-page]
                                ranked search of every installed pack
-  pman -g <regex> [-t topic|pack]... [-p page]... [-n max] [--all] [-s|-i] [-w] [-F]
+  tdocs -g <regex> [-t topic|pack]... [-p page]... [-n max] [--all] [-s|-i] [-w] [-F]
                                grep: every line matching the regex, as page:line: text
                                (-p one page, -s match case, -i ignore case, -w whole word,
                                -F plain text; default: case matters only if there is a capital)
-  pman -f <words>              find pages by name or title
-  pman reindex [pack...]       (re)build search.idx for installed packs lacking one
-  pman list [topic]            topics, or the pages of one topic
-  pman pack list               available and installed packs, grouped
-  pman pack install <id|@group>...    download packs or a whole group (or: pack install all)
+  tdocs -f <words>              find pages by name or title
+  tdocs reindex [pack...]       (re)build search.idx for installed packs lacking one
+  tdocs list [topic]            topics, or the pages of one topic
+  tdocs pack list               available and installed packs, grouped
+  tdocs pack install <id|@group>...    download packs or a whole group (or: pack install all)
                                pack remove <id|@group>...   delete them (or: pack remove all)
-  pman pack update             update installed packs (and re-import local ones)
-  pman pack info <id>          source, upstream version, fetched date, license
-  pman pack outdated           installed packs with a newer version or a stale snapshot
-  pman license <pack|page>     license of the pack providing a page
-  pman add <file.md|dir> [--name n]
-                               read your own markdown notes as a pack (pman n); refresh with
-                               pman add again or pman pack update, delete with pack remove n
+  tdocs pack update             update installed packs (and re-import local ones)
+  tdocs pack info <id>          source, upstream version, fetched date, license
+  tdocs pack outdated           installed packs with a newer version or a stale snapshot
+  tdocs license <pack|page>     license of the pack providing a page
+  tdocs add <file.md|.html|.pdf|dir|url> [--name n]
+                               read your own notes/pages/pdfs (or a url) as a pack (tdocs n);
+                               refresh with tdocs add again or tdocs pack update, delete with
+                               pack remove n
 
 examples:
-  pman c printf        pman c syntax        pman ts generics
-  pman py str.join     pman -k type guard   pman c 2.1
+  tdocs c printf        tdocs c syntax        tdocs ts generics
+  tdocs py str.join     tdocs -k type guard   tdocs c 2.1
 
 in a page: j/k line  space/b page  d/u half  gg/G ends  /text ?text search  n/N next/prev  t sections
             :N line  :set nu/rnu  :grep words  :open name  F1 all keys  q quit
 When output is not a terminal the page is printed as plain text.
-env: PMAN_HOME (data dir), PMAN_REGISTRY (registry URL or file), PMAN_DOCS (extra docs dir)";
+env: TDOCS_HOME (data dir), TDOCS_REGISTRY (registry URL or file), TDOCS_DOCS (extra docs dir)";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -71,7 +74,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             if !msg.is_empty() {
-                eprintln!("pman: {msg}");
+                eprintln!("tdocs: {msg}");
             }
             ExitCode::from(1)
         }
@@ -89,7 +92,7 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "-V" | "--version" => {
-            outln!("pman {}", env!("CARGO_PKG_VERSION"));
+            outln!("tdocs {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         "pack" => packs(&args[1..]),
@@ -122,6 +125,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "reindex" => reindex(&args[1..]),
         "license" => license(args.get(1).map(String::as_str)),
+        other if other.starts_with('-') => Err(format!("unknown option '{other}' (tdocs --help lists them)")),
         _ => lookup(args),
     }
 }
@@ -131,7 +135,7 @@ fn load_index() -> Index {
     for (id, _) in pack::installed() {
         ix.load_pack(&pack::pack_dir(&id));
     }
-    if let Ok(dir) = std::env::var("PMAN_DOCS") {
+    if let Some(dir) = pack::env_var("DOCS") {
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for e in rd.flatten() {
                 ix.scan(&e.path().join("man"));
@@ -153,26 +157,34 @@ fn lookup(args: &[String]) -> Result<(), String> {
         Resolved::Page(id, line, section_only) => show(&ix, &id, line, vec![], section_only),
         Resolved::Topic(t) => browse(&ix, &t),
         Resolved::Choose(found) => choose(&ix, &found, &args[1..].join(" ")),
+        Resolved::NoSection(msg) => Err(msg),
         Resolved::Missing(msg) => {
-            // `pman web`: the name of an installed pack lists the topics inside it.
+            // `tdocs web`: the name of an installed pack lists the topics inside it.
             let key = args[0].to_lowercase();
             if args.len() == 1 && pack::installed_version(&key).is_some() {
                 let mut one = Index::default();
                 one.load_pack(&pack::pack_dir(&key));
-                outln!("pack '{key}' holds these topics (pman <topic> [page]):");
+                outln!("pack '{key}' holds these topics (tdocs <topic> [page]):");
                 let topics = one.topics();
                 let w = topics.iter().map(String::len).max().unwrap_or(0).max(2);
                 for t in &topics {
                     let n = one.sub_pages(t).len();
-                    outln!("  {t:<w$} {}   (pman list {t})", page_count(n));
+                    outln!("  {t:<w$} {}   (tdocs list {t})", page_count(n));
                 }
                 return Ok(());
             }
+            if args.len() > 1 {
+                if !ix.sub_pages(&key).is_empty() {
+                    let prefix = format!("{key}.");
+                    let near: Vec<String> = ix.suggest(&args[1], 200).into_iter().filter(|s| *s == key || s.starts_with(&prefix)).take(5).collect();
+                    return Err(if near.is_empty() { msg } else { format!("{msg}. Did you mean: {}?", near.join(", ")) });
+                }
+            }
             // Tail match unique to one page (e.g. only w3s.bash_intro) opens directly.
             let tails: Vec<&str> = ix.pages.keys().filter(|id| id.rsplit('.').next() == Some(key.as_str())).map(|s| s.as_str()).collect();
-            if tails.len() == 1 {
+            if args.len() == 1 && tails.len() == 1 {
                 let id = tails[0].to_string();
-                eprintln!("pman: showing {id}");
+                eprintln!("tdocs: showing {id}");
                 return show(&ix, &id, 0, vec![], false);
             }
             let suggestions = ix.suggest(&key, 8);
@@ -201,6 +213,9 @@ fn lookup(args: &[String]) -> Result<(), String> {
                 if let Resolved::Page(id, line, so) = resolve(&ix, args) {
                     return show(&ix, &id, line, vec![], so);
                 }
+                if let Resolved::NoSection(msg) = resolve(&ix, args) {
+                    return Err(msg);
+                }
                 if let Resolved::Topic(t) = resolve(&ix, args) {
                     return browse(&ix, &t);
                 }
@@ -220,6 +235,8 @@ enum Resolved {
     /// several sections match; (page, section, score)
     Choose(Vec<(String, usize, i32)>),
     Missing(String),
+    /// the page exists but the section does not, and nobody is there to read the top of it
+    NoSection(String),
 }
 
 fn resolve(ix: &Index, args: &[String]) -> Resolved {
@@ -228,7 +245,7 @@ fn resolve(ix: &Index, args: &[String]) -> Resolved {
     let mut page = ix.page(&key);
     let mut rest = rest;
     if page.is_none() && key.contains('.') {
-        // pman py.str.join -> page py.str, section join
+        // tdocs py.str.join -> page py.str, section join
         let mut k = key.clone();
         while page.is_none() && k.contains('.') {
             k.truncate(k.rfind('.').unwrap());
@@ -239,17 +256,17 @@ fn resolve(ix: &Index, args: &[String]) -> Resolved {
         }
     }
     if page.is_none() && args.len() > 1 && ix.sub_pages(&key).is_empty() {
-        // pman docker run -> the page that documents "docker-run"
+        // tdocs docker run -> the page that documents "docker-run"
         if let Some(p) = ix.by_name(&format!("{key}-{}", args[1].to_lowercase())) {
             return open_query(ix, p, &args[2..].join(" "));
         }
     }
     if page.is_none() && ix.sub_pages(&key).is_empty() {
-        page = ix.by_name(&key); // pman sprintf
+        page = ix.by_name(&key); // tdocs sprintf
     }
     if let Some(p) = page {
         if p.id == key && args.len() > 1 && !ix.sub_pages(&key).is_empty() {
-            // pman js array map -> js.array-map ; pman bash ref -> bash.ref
+            // tdocs js array map -> js.array-map ; tdocs bash ref -> bash.ref
             let joined = format!("{key}.{}", args[1..].join("-").to_lowercase());
             if let Some(sp) = ix.page(&joined) {
                 return open_query(ix, sp, "");
@@ -264,7 +281,7 @@ fn resolve(ix: &Index, args: &[String]) -> Resolved {
         if rest.is_empty() {
             return Resolved::Topic(key);
         }
-        // pman cpp vector push_back -> cpp.vector-push_back ; pman css selector hover -> css.selector-hover
+        // tdocs cpp vector push_back -> cpp.vector-push_back ; tdocs css selector hover -> css.selector-hover
         let joined = format!("{key}.{}", args[1..].join("-").to_lowercase());
         if let Some(sp) = ix.page(&joined) {
             return open_query(ix, sp, "");
@@ -282,9 +299,9 @@ fn resolve(ix: &Index, args: &[String]) -> Resolved {
             return open_query(ix, sp, &args[2..].join(" "));
         }
         return topic_sections(ix, &key, &rest)
-            .unwrap_or_else(|| Resolved::Missing(format!("no section '{rest}' in {key} (try: pman -k {rest})")));
+            .unwrap_or_else(|| Resolved::Missing(format!("no section '{rest}' in {key} (try: tdocs -k {rest})")));
     }
-    Resolved::Missing(format!("no manual for '{key}' (pman list shows what is installed)"))
+    Resolved::Missing(format!("no manual for '{key}' (tdocs list shows what is installed)"))
 }
 
 fn open_query(ix: &Index, p: &index::Page, q: &str) -> Resolved {
@@ -294,15 +311,24 @@ fn open_query(ix: &Index, p: &index::Page, q: &str) -> Resolved {
     if let Some(s) = ix.find_section(p, q) {
         return Resolved::Page(p.id.clone(), p.sections()[s].line, true);
     }
-    // Not a section of this page: maybe one of its topic's other pages (pman bash cd -> bash.ref).
+    // Not a section of this page: maybe one of its topic's other pages (tdocs bash cd -> bash.ref).
     if let Some(r) = topic_sections(ix, &p.topic, q) {
         return r;
     }
-    let suggestions = ix.suggest_sections(p, q, 5);
+    let mut suggestions = ix.suggest_sections(p, q, 5);
+    // a topic's own page: the mistyped word may be one of the topic's other pages
+    if p.id == p.topic {
+        let prefix = format!("{}.", p.topic);
+        suggestions.extend(ix.suggest(q, 200).into_iter().filter(|s| s.starts_with(&prefix)).take(3));
+    }
+    if !tty() {
+        let hint = if suggestions.is_empty() { String::new() } else { format!(". Did you mean: {}?", suggestions.join(", ")) };
+        return Resolved::NoSection(format!("no section '{q}' in {}{hint}", p.id));
+    }
     if suggestions.is_empty() {
-        eprintln!("pman: no section '{q}' in {}; opening the top", p.id);
+        eprintln!("tdocs: no section '{q}' in {}; opening the top", p.id);
     } else {
-        eprintln!("pman: no section '{q}' in {}; did you mean: {}? opening the top", p.id, suggestions.join(", "));
+        eprintln!("tdocs: no section '{q}' in {}; did you mean: {}? opening the top", p.id, suggestions.join(", "));
     }
     Resolved::Page(p.id.clone(), 0, false)
 }
@@ -318,7 +344,7 @@ fn topic_sections(ix: &Index, topic: &str, q: &str) -> Option<Resolved> {
     Some(Resolved::Page(best.0.clone(), line, true))
 }
 
-/// `pman html`: in a terminal an interactive, filterable list of the topic's pages (Enter opens a page,
+/// `tdocs html`: in a terminal an interactive, filterable list of the topic's pages (Enter opens a page,
 /// closing it returns to the list); otherwise a plain listing.
 fn browse(ix: &Index, topic: &str) -> Result<(), String> {
     if !(tty() && io::stdin().is_terminal()) {
@@ -499,9 +525,9 @@ fn interactive() -> bool {
     tty() && io::stdin().is_terminal()
 }
 
-/// `pman -g text`: every line containing the text. Plain `page:line: text` when piped, a list in a terminal.
+/// `tdocs -g text`: every line containing the text. Plain `page:line: text` when piped, a list in a terminal.
 fn grep_cmd(ix: &Index, args: &[String]) -> Result<(), String> {
-    const USAGE: &str = "usage: pman -g <regex> [-t topic|pack]... [-p page]... [-n max] [--all] [-s|-i] [-w] [-F]";
+    const USAGE: &str = "usage: tdocs -g <regex> [-t topic|pack]... [-p page]... [-n max] [--all] [-s|-i] [-w] [-F]";
     let (mut words, mut topic_names, mut pages) = (Vec::new(), Vec::new(), Vec::new());
     let (mut max, mut all, mut case, mut word, mut fixed) = (30usize, false, None, false, false);
     let mut it = args.iter();
@@ -531,7 +557,7 @@ fn grep_cmd(ix: &Index, args: &[String]) -> Result<(), String> {
     let mut only = Vec::new();
     for name in &pages {
         let key = name.to_lowercase();
-        let p = ix.page(&key).or_else(|| ix.by_name(&key)).ok_or_else(|| format!("no page '{name}' (pman -f {name} finds pages)"))?;
+        let p = ix.page(&key).or_else(|| ix.by_name(&key)).ok_or_else(|| format!("no page '{name}' (tdocs -f {name} finds pages)"))?;
         only.push(p.id.clone());
     }
     let case_sensitive = case.unwrap_or_else(|| text.chars().any(char::is_uppercase));
@@ -552,20 +578,20 @@ fn grep_cmd(ix: &Index, args: &[String]) -> Result<(), String> {
         outln!("{}:{}: {}", h.page, h.line + 1, clip_text(&h.text, 160));
     }
     if more {
-        eprintln!("pman: more matches; raise -n or use --all");
+        eprintln!("tdocs: more matches; raise -n or use --all");
     }
     Ok(())
 }
 
-/// `pman -f words`: pages whose name or title match. A filterable list in a terminal, `id  title` lines when piped.
+/// `tdocs -f words`: pages whose name or title match. A filterable list in a terminal, `id  title` lines when piped.
 fn find_cmd(ix: &Index, args: &[String]) -> Result<(), String> {
     let query = args.join(" ");
     if query.trim().is_empty() {
-        return Err("usage: pman -f <words>".into());
+        return Err("usage: tdocs -f <words>".into());
     }
     let found = ix.find_pages(&query);
     if found.is_empty() {
-        outln!("no page matches '{}' (pman -k searches the text)", query.trim());
+        outln!("no page matches '{}' (tdocs -k searches the text)", query.trim());
         return Ok(());
     }
     if !interactive() {
@@ -597,9 +623,9 @@ fn try_install_for(key: &str) -> Result<bool, String> {
     if pack::installed_version(id) == Some(info.version) {
         return Ok(false);
     }
-    eprintln!("pman: '{topic}' docs are in the '{id}' pack, not installed ({:.1} MB).", info.size as f64 / 1048576.0);
+    eprintln!("tdocs: '{topic}' docs are in the '{id}' pack, not installed ({:.1} MB).", info.size as f64 / 1048576.0);
     if !(io::stdin().is_terminal() && io::stderr().is_terminal()) {
-        return Err(format!("run: pman pack install {id}"));
+        return Err(format!("run: tdocs pack install {id}"));
     }
     eprint!("install now? [Y/n] ");
     let _ = io::stderr().flush();
@@ -652,7 +678,7 @@ fn side_by_side(rows: Vec<Vec<String>>) -> Vec<Vec<String>> {
 
 fn list(ix: &Index, topic: Option<&str>) {
     if ix.pages.is_empty() {
-        outln!("no docs installed. try: pman pack list");
+        outln!("no docs installed. try: tdocs pack list");
         return;
     }
     match topic {
@@ -710,7 +736,7 @@ fn apropos(ix: &Index, args: &[String]) -> Result<(), String> {
     }
     let query = words.join(" ");
     if query.trim().is_empty() {
-        return Err("usage: pman -k <words> [-t topic|pack]... [-n max] [--all] [--by-page]".into());
+        return Err("usage: tdocs -k <words> [-t topic|pack]... [-n max] [--all] [--by-page]".into());
     }
     let topics: Option<Vec<String>> = if topic_names.is_empty() {
         None
@@ -782,7 +808,7 @@ fn apropos(ix: &Index, args: &[String]) -> Result<(), String> {
 }
 
 /// Builds `search.idx` for installed packs that do not have one yet (installs from before this
-/// feature, or `pman reindex` asked explicitly).
+/// feature, or `tdocs reindex` asked explicitly).
 fn reindex(args: &[String]) -> Result<(), String> {
     let ids: Vec<String> = if args.is_empty() { pack::installed().into_iter().map(|(id, _)| id).collect() } else { args.to_vec() };
     let mut n = 0;
@@ -801,9 +827,9 @@ fn reindex(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `pman license [pack|page]`: the license of the pack providing a page, or of a pack itself.
+/// `tdocs license [pack|page]`: the license of the pack providing a page, or of a pack itself.
 fn license(key: Option<&str>) -> Result<(), String> {
-    let key = key.ok_or("usage: pman license <pack|page>")?;
+    let key = key.ok_or("usage: tdocs license <pack|page>")?;
     let reg = pack::fetch_registry_cached()?;
     let id = if reg.packs.contains_key(key) {
         key.to_string()
@@ -842,21 +868,21 @@ fn ensure_indexes() {
         }
         eprintln!("indexing {id}...");
         if let Err(e) = index::reindex_installed(&dir) {
-            eprintln!("pman: failed to index {id}: {e}");
+            eprintln!("tdocs: failed to index {id}: {e}");
         }
     }
 }
 
 // ---- packs -----------------------------------------------------------------------------------
 
-/// `pman --repl [command...]`: a prompt with history and tab completion, for hosts that give pman a
+/// `tdocs --repl [command...]`: a prompt with history and tab completion, for hosts that give tdocs a
 /// terminal but no shell (the phone).
 fn repl(initial: &[String]) -> Result<(), String> {
-    outln!("pman: topic or page to open, -k words to search, list, pack, exit  (tab completes)");
+    outln!("tdocs: topic or page to open, -k words to search, list, pack, exit  (tab completes)");
     let run_line = |words: &[String]| {
         if let Err(e) = run(words) {
             if !e.is_empty() {
-                eprintln!("pman: {e}");
+                eprintln!("tdocs: {e}");
             }
         }
     };
@@ -868,12 +894,12 @@ fn repl(initial: &[String]) -> Result<(), String> {
     let mut words = completion_words();
     loop {
         let line = if interactive {
-            match repl::read_line("pman> ", &history, &|b| complete(&words, b)).map_err(|e| e.to_string())? {
+            match repl::read_line("tdocs> ", &history, &|b| complete(&words, b)).map_err(|e| e.to_string())? {
                 Some(l) => l,
                 None => return Ok(()),
             }
         } else {
-            print!("pman> ");
+            print!("tdocs> ");
             let _ = io::stdout().flush();
             let mut l = String::new();
             if io::stdin().lock().read_line(&mut l).map_err(|e| e.to_string())? == 0 {
@@ -883,7 +909,7 @@ fn repl(initial: &[String]) -> Result<(), String> {
         };
         history.add(line.trim());
         let mut args: Vec<String> = line.split_whitespace().map(String::from).collect();
-        if args.first().map_or(false, |w| w == "pman" || w == "man") {
+        if args.first().map_or(false, |w| w == "tdocs" || w == "man") {
             args.remove(0);
         }
         match args.first().map(String::as_str) {
@@ -937,7 +963,7 @@ fn complete(w: &Words, before: &str) -> (usize, Vec<String>) {
     let cur: String = if before.ends_with(char::is_whitespace) { String::new() } else { before.split_whitespace().last().unwrap_or("").to_string() };
     let start = before.chars().count() - cur.chars().count();
     let mut prev: Vec<&str> = before[..before.len() - cur.len()].split_whitespace().collect();
-    if prev.first().map_or(false, |p| *p == "pman" || *p == "man") {
+    if prev.first().map_or(false, |p| *p == "tdocs" || *p == "man") {
         prev.remove(0);
     }
     let lc = cur.to_lowercase();
@@ -958,6 +984,7 @@ fn complete(w: &Words, before: &str) -> (usize, Vec<String>) {
 }
 
 fn add(args: &[String]) -> Result<(), String> {
+    const USAGE: &str = "usage: tdocs add <file.md|.html|.pdf|dir|pack.zip|url> [--name n]";
     let (mut path, mut name) = (None, None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -966,10 +993,18 @@ fn add(args: &[String]) -> Result<(), String> {
         } else if path.is_none() {
             path = Some(a.clone());
         } else {
-            return Err("usage: pman add <file.md|dir|pack.zip> [--name n]".into());
+            return Err(USAGE.into());
         }
     }
-    let path = path.ok_or("usage: pman add <file.md|dir|pack.zip> [--name n]")?;
+    let path = path.ok_or(USAGE)?;
+    if pack::is_url(&path) {
+        let name = name
+            .or_else(|| derive_name_from_url(&path))
+            .map(|n| md::slug(std::path::Path::new(&n)))
+            .filter(|n| !n.is_empty())
+            .ok_or("cannot derive a name from the url; use --name")?;
+        return import_url(&name, &path);
+    }
     let src = std::path::Path::new(&path);
     if !src.exists() {
         return Err(format!("{path}: no such file or folder"));
@@ -985,10 +1020,45 @@ fn add(args: &[String]) -> Result<(), String> {
     import_local(&name, src)
 }
 
-fn import_local(name: &str, src: &std::path::Path) -> Result<(), String> {
+/// Last non-empty path segment of a url, percent-decoded and without its extension (e.g.
+/// `https://x.com/docs/guide.html` -> `"guide"`, `https://x.com/docs/` -> `"docs"`, no path
+/// segment at all -> `None`, forcing `--name`.
+fn derive_name_from_url(url: &str) -> Option<String> {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let path = path.strip_prefix("http://").or_else(|| path.strip_prefix("https://")).unwrap_or(path);
+    let path = path.split_once('/').map(|(_, rest)| rest).unwrap_or("");
+    let seg = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let seg = percent_decode(seg);
+    let seg = std::path::Path::new(&seg).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or(seg);
+    if seg.is_empty() {
+        None
+    } else {
+        Some(seg)
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(byte) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn guard_name(name: &str) -> Result<(), String> {
     const RESERVED: [&str; 10] = ["pack", "list", "add", "help", "update", "remove", "install", "all", "reindex", "license"];
     if RESERVED.contains(&name) {
-        return Err(format!("'{name}' is a pman command; pick another with --name"));
+        return Err(format!("'{name}' is a tdocs command; pick another with --name"));
     }
     if pack::installed_version(name).is_some() && pack::local_source(name).is_none() {
         return Err(format!("'{name}' is an installed doc pack; pick another with --name"));
@@ -997,9 +1067,23 @@ fn import_local(name: &str, src: &std::path::Path) -> Result<(), String> {
     if known && pack::local_source(name).is_none() {
         return Err(format!("'{name}' is a downloadable doc pack; pick another with --name"));
     }
+    Ok(())
+}
+
+fn import_local(name: &str, src: &std::path::Path) -> Result<(), String> {
+    guard_name(name)?;
     let again = pack::local_source(name).is_some();
     let n = pack::add_local(name, src)?;
-    outln!("{} {name}: {n} page{} (pman {name})", if again { "updated" } else { "added" }, if n == 1 { "" } else { "s" });
+    outln!("{} {name}: {n} page{} (tdocs {name})", if again { "updated" } else { "added" }, if n == 1 { "" } else { "s" });
+    Ok(())
+}
+
+fn import_url(name: &str, url: &str) -> Result<(), String> {
+    guard_name(name)?;
+    let again = pack::local_source(name).is_some();
+    let tmp = pack::fetch_to_temp(url)?;
+    let n = pack::add_local_as(name, &tmp, Some(url))?;
+    outln!("{} {name}: {n} page{} (tdocs {name})", if again { "updated" } else { "added" }, if n == 1 { "" } else { "s" });
     Ok(())
 }
 
@@ -1140,16 +1224,16 @@ fn packs(args: &[String]) -> Result<(), String> {
                         available_rows.push(vec![id.clone(), format!("{:.1} MB", info.size as f64 / 1048576.0), info.desc.clone()]);
                     }
                     available_rows.sort_by(|a, b| a[0].cmp(&b[0]));
-                    table("available (pman pack install <id>)", &["#", "PACK", "SIZE", "DESCRIPTION"], &numbered(available_rows), 60);
+                    table("available (tdocs pack install <id>)", &["#", "PACK", "SIZE", "DESCRIPTION"], &numbered(available_rows), 60);
                 }
-                Err(e) => eprintln!("pman: {e}"),
+                Err(e) => eprintln!("tdocs: showing installed packs only; the list of available packs could not be loaded.\n       {e}"),
             }
             Ok(())
         }
         "info" => {
-            let id = args.get(1).ok_or("usage: pman pack info <id>")?;
+            let id = args.get(1).ok_or("usage: tdocs pack info <id>")?;
             let reg = pack::fetch_registry_cached()?;
-            let info = reg.packs.get(id).ok_or(format!("no pack '{id}' (pman pack list)"))?;
+            let info = reg.packs.get(id).ok_or(format!("no pack '{id}' (tdocs pack list)"))?;
             outln!("{id}: {}", info.desc);
             outln!("  registry version: {}", info.version);
             if let Some(v) = pack::installed_version(id) {
@@ -1211,7 +1295,7 @@ fn packs(args: &[String]) -> Result<(), String> {
             let ids: Vec<String> = args[1..].to_vec();
             if sub == "remove" {
                 if ids.is_empty() {
-                    return Err("usage: pman pack remove <id>... | @group | all".into());
+                    return Err("usage: tdocs pack remove <id>... | @group | all".into());
                 }
                 let ids = if ids.iter().any(|i| i == "all" || i == "--all") {
                     pack::installed().into_iter().map(|(id, _)| id).collect()
@@ -1230,8 +1314,11 @@ fn packs(args: &[String]) -> Result<(), String> {
             if sub == "update" {
                 for (id, _) in pack::installed() {
                     if let Some(src) = pack::local_source(&id) {
-                        if !src.exists() {
-                            eprintln!("pman: source of '{id}' is gone ({}); keeping the imported copy", src.display());
+                        let url = src.to_string_lossy().to_string();
+                        if pack::is_url(&url) {
+                            import_url(&id, &url)?;
+                        } else if !src.exists() {
+                            eprintln!("tdocs: source of '{id}' is gone ({}); keeping the imported copy", src.display());
                         } else if pack::local_source_stale(&id, &src) {
                             import_local(&id, &src)?;
                         }
@@ -1265,7 +1352,7 @@ fn packs(args: &[String]) -> Result<(), String> {
                             return Ok(());
                         }
                     } else {
-                        eprintln!("pman: group expands to {} packs, {new_mb:.1} MB", expanded.len());
+                        eprintln!("tdocs: group expands to {} packs, {new_mb:.1} MB", expanded.len());
                     }
                 }
                 expanded
@@ -1274,20 +1361,20 @@ fn packs(args: &[String]) -> Result<(), String> {
                 if sub == "update" && locals > 0 {
                     return Ok(());
                 }
-                return Err(if sub == "update" { "nothing installed".into() } else { "usage: pman pack install <id>...".into() });
+                return Err(if sub == "update" { "nothing installed".into() } else { "usage: tdocs pack install <id>...".into() });
             }
             let mut current = 0;
             let mut to_install: Vec<(String, u32, Option<u32>)> = Vec::new();
             for id in targets {
                 let Some(info) = reg.packs.get(&id) else {
                     if sub == "update" {
-                        eprintln!("pman: '{id}' is no longer in the registry; keeping the installed copy");
+                        eprintln!("tdocs: '{id}' is no longer in the registry; keeping the installed copy");
                         continue;
                     }
-                    return Err(format!("no pack '{id}' (pman pack list)"));
+                    return Err(format!("no pack '{id}' (tdocs pack list)"));
                 };
                 if pack::local_source(&id).is_some() {
-                    return Err(format!("'{id}' is one of your local packs; remove it first (pman pack remove {id})"));
+                    return Err(format!("'{id}' is one of your local packs; remove it first (tdocs pack remove {id})"));
                 }
                 let old = pack::installed_version(&id);
                 if old == Some(info.version) {
@@ -1303,7 +1390,7 @@ fn packs(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        _ => Err("usage: pman pack list | install <id|@group>... | remove <id|@group>... | update | info <id> | outdated".into()),
+        _ => Err("usage: tdocs pack list | install <id|@group>... | remove <id|@group>... | update | info <id> | outdated".into()),
     }
 }
 
@@ -1353,7 +1440,7 @@ fn install_parallel(reg: &pack::Registry, to_install: Vec<(String, u32, Option<u
                 changed += 1;
             }
             Err(e) => {
-                eprintln!("pman: {id}: {e}");
+                eprintln!("tdocs: {id}: {e}");
                 failed += 1;
             }
         }
@@ -1362,7 +1449,7 @@ fn install_parallel(reg: &pack::Registry, to_install: Vec<(String, u32, Option<u
         return Err(format!("{failed} pack(s) failed to install"));
     }
     if failed > 0 {
-        eprintln!("pman: {failed} pack(s) failed to install, {changed} installed");
+        eprintln!("tdocs: {failed} pack(s) failed to install, {changed} installed");
     }
     Ok(changed)
 }

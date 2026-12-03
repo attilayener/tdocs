@@ -1,6 +1,6 @@
 """Builds docs/gnu/ from the GNU manuals shipped as Info files in Debian packages (GFDL): coreutils, sed, grep,
 findutils, diffutils, binutils, and from non-free: gawk, make, gdb, gcc.
-One page per manual (gnu.coreutils, gnu.gdb, ...); every Info node is a section, so `pman gnu gdb breakpoints` jumps.
+One page per manual (gnu.coreutils, gnu.gdb, ...); every Info node is a section, so `tdocs gnu gdb breakpoints` jumps.
 Downloads the .deb files from deb.debian.org into .cache/debs/."""
 import gzip
 import io
@@ -95,10 +95,10 @@ def convert(stem, pid, text):
         if m and not chunk.lstrip().startswith(("Tag Table", "Indirect")):
             nodes.append((m.group(1).strip(), m.group(2)))
     head = f"GNU.{pid.upper()}(1)"
-    pad = max(2, 80 - len(head) * 2 - len("Sandbox manual"))
+    pad = max(2, 80 - len(head) * 2 - len("tdocs manual"))
     first = nodes[0][1] if nodes else ""
     title = next((l.strip() for l in first.split("\n") if l.strip() and not l.startswith("*")), stem)
-    out = [f"{head}{' ' * (pad // 2)}Sandbox manual{' ' * (pad - pad // 2)}{head}", "",
+    out = [f"{head}{' ' * (pad // 2)}tdocs manual{' ' * (pad - pad // 2)}{head}", "",
            IND + "NAME", "", IND + f"{pid} - {title}"[:150], ""]
     seen = set()
     for name, body in nodes:

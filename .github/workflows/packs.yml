@@ -38,8 +38,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .cache
-          key: pman-importer-cache-${{ github.run_id }}
-          restore-keys: pman-importer-cache-
+          key: tdocs-importer-cache-${{ github.run_id }}
+          restore-keys: tdocs-importer-cache-
 
       - run: pip install pyyaml
 
@@ -61,7 +61,7 @@ jobs:
       - name: Check navigation footers (Previous:/Next:/Contents:)
         run: python tools/check_nav.py
 
-      - name: Build pman and run its tests
+      - name: Build tdocs and run its tests
         run: |
           cargo build --release
           cargo test --release
@@ -77,11 +77,11 @@ jobs:
 
       - name: Smoke test (install two packs from the freshly built registry)
         run: |
-          export PMAN_HOME="$RUNNER_TEMP/pman_home"
-          export PMAN_REGISTRY="$GITHUB_WORKSPACE/dist/registry.json"
-          ./target/release/pman pack install c python
-          ./target/release/pman -k printf
-          ./target/release/pman pack list
+          export TDOCS_HOME="$RUNNER_TEMP/tdocs_home"
+          export TDOCS_REGISTRY="$GITHUB_WORKSPACE/dist/registry.json"
+          ./target/release/tdocs pack install c python
+          ./target/release/tdocs -k printf
+          ./target/release/tdocs pack list
 
       - name: Publish (changed packs + registry only)
         if: github.event.inputs.publish == 'true' || github.event_name == 'schedule'

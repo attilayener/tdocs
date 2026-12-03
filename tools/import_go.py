@@ -32,7 +32,7 @@ def fetch(url):
     f = os.path.join(CACHE, hashlib.sha1(url.encode()).hexdigest() + ".html")
     if os.path.exists(f):
         return open(f, encoding="utf-8").read()
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 pman-docs-import"})
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 tdocs-docs-import"})
     html = urllib.request.urlopen(req, timeout=60).read().decode("utf-8", "replace")
     open(f, "w", encoding="utf-8").write(html)
     time.sleep(0.4)

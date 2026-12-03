@@ -1,4 +1,4 @@
-"""Linux man-pages (troff) -> pman page text. Used by import_linux.py."""
+"""Linux man-pages (troff) -> tdocs page text. Used by import_linux.py."""
 import re
 import shlex
 
@@ -161,8 +161,8 @@ def convert(text, name, sec, label="Linux"):
     while out and out[-1] == "":
         out.pop()
     h = f"{name.upper()}({sec})"
-    pad = 80 - len(h) * 2 - len("Sandbox manual")
-    head = f"{h}{' ' * (pad // 2)}Sandbox manual{' ' * (pad - pad // 2)}{h}"
+    pad = 80 - len(h) * 2 - len("tdocs manual")
+    head = f"{h}{' ' * (pad // 2)}tdocs manual{' ' * (pad - pad // 2)}{h}"
     return "\n".join([head, ""] + out + ["", f"{label} manual".ljust(40) + "from the Linux man-pages project", ""])
 
 

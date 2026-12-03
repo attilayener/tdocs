@@ -12,7 +12,7 @@ def fetch(url, delay=0.25):
     f = os.path.join(CACHE, hashlib.sha1(url.encode()).hexdigest() + ".html")
     if os.path.exists(f):
         return open(f, encoding="utf-8").read()
-    html = subprocess.run(["curl", "-sSL", "--fail", "-m", "90", "-A", "Mozilla/5.0 pman-docs-import", url],
+    html = subprocess.run(["curl", "-sSL", "--fail", "-m", "90", "-A", "Mozilla/5.0 tdocs-docs-import", url],
                           capture_output=True, check=True).stdout.decode("utf-8", "replace")
     open(f, "w", encoding="utf-8").write(html)
     time.sleep(delay)

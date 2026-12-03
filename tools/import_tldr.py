@@ -49,8 +49,8 @@ def convert(md, name):
             examples.append((pending or "", placeholders(s.strip("`"))))
             pending = None
     h = f"{('CMD.' + name).upper()}(1)"
-    pad = max(2, 80 - len(h) * 2 - len("Sandbox manual"))
-    out = [f"{h}{' ' * (pad // 2)}Sandbox manual{' ' * (pad - pad // 2)}{h}", ""]
+    pad = max(2, 80 - len(h) * 2 - len("tdocs manual"))
+    out = [f"{h}{' ' * (pad // 2)}tdocs manual{' ' * (pad - pad // 2)}{h}", ""]
     first = desc[0] if desc else ""
     out += [IND + "NAME", "", IND + f"{name} - {first}".rstrip(" -"), ""]
     if len(desc) > 1 or more:

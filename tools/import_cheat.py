@@ -91,8 +91,8 @@ def convert(name, body, tags, source, header_block):
         desc = "cheat sheet" + (f" ({', '.join(tags)})" if tags else "")
     desc = re.sub(r"\s+", " ", desc)
     h = f"CHEAT.{page_id(name).upper()}(1)"
-    pad = max(2, 80 - len(h) * 2 - len("Sandbox manual"))
-    out = [f"{h}{' ' * (pad // 2)}Sandbox manual{' ' * (pad - pad // 2)}{h}", ""]
+    pad = max(2, 80 - len(h) * 2 - len("tdocs manual"))
+    out = [f"{h}{' ' * (pad // 2)}tdocs manual{' ' * (pad - pad // 2)}{h}", ""]
     out += [IND + "NAME", "", IND + f"{name} - {desc}", ""]
     out += [IND + "EXAMPLES", ""]
     n = 0

@@ -1,6 +1,6 @@
-"""HTML -> pman page text (stdlib only).
+"""HTML -> tdocs page text (stdlib only).
 
-Pages use the man-style layout pman parses: a header line, then headings as 7-space-indented
+Pages use the man-style layout tdocs parses: a header line, then headings as 7-space-indented
 CAPS lines with blank lines around, paragraphs at 7 spaces, code at 9, bullets as `* text`.
 """
 import re
@@ -14,7 +14,7 @@ HEADING_OK = re.compile(r"[^A-Z0-9 ,&'()./:_+#-]")
 
 
 def heading_text(s):
-    """Fold to ASCII caps in the character set pman accepts for headings."""
+    """Fold to ASCII caps in the character set tdocs accepts for headings."""
     s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode("ascii").upper()
     s = HEADING_OK.sub(" ", s)
     s = re.sub(r"\s+", " ", s).strip(" -.,:/")
@@ -179,8 +179,8 @@ class Converter(HTMLParser):
     def render(self, title, pid, topic_label):
         out = []
         h = f"{pid.upper()}(1)"
-        pad = max(2, 80 - len(h) * 2 - len("Sandbox manual"))
-        out.append(f"{h}{' ' * (pad // 2)}Sandbox manual{' ' * (pad - pad // 2)}{h}")
+        pad = max(2, 80 - len(h) * 2 - len("tdocs manual"))
+        out.append(f"{h}{' ' * (pad // 2)}tdocs manual{' ' * (pad - pad // 2)}{h}")
         out.append("")
         first = True
         for kind, text, depth, quote in self.blocks:

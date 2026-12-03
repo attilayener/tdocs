@@ -9,7 +9,7 @@
     python tools/build_packs.py --publish         create/update the GitHub release `latest` (gh);
                                                    with --changed-only, uploads only changed files
 
-Each pack folder holds `man/` in the layout pman scans: man/js.txt is page `js`,
+Each pack folder holds `man/` in the layout tdocs scans: man/js.txt is page `js`,
 man/ts/classes.txt is page `ts.classes`. Versions live in tools/versions.json, not here, and are
 bumped automatically by --changed-only; PACKS only has topics/desc/group.
 
@@ -209,7 +209,7 @@ def main():
             subprocess.run(["gh", "release", "upload", "latest", *upload, "--clobber"], check=True)
         else:
             subprocess.run(["gh", "release", "create", "latest", *upload, "--title", "Doc packs",
-                            "--notes", "Registry and doc packs for pman."], check=True)
+                            "--notes", "Registry and doc packs for tdocs."], check=True)
 
 
 def write_licenses_md(reg):

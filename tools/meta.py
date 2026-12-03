@@ -5,7 +5,7 @@
                upstream_version="27", license="Apache-2.0", license_url="https://.../LICENSE")
 
 build_packs.py reads this file (if present) and copies its fields into the registry entry; the
-file itself ships inside the pack's zip too, so `pman pack info` works without a registry round
+file itself ships inside the pack's zip too, so `tdocs pack info` works without a registry round
 trip for a locally-added pack.
 """
 import datetime

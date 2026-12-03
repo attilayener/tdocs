@@ -33,7 +33,7 @@ WANT = ("book/", "reference/", "cargo/", "rust-by-example/", "nomicon/", "error_
 
 
 def download(url, dest):
-    req = urllib.request.Request(url, headers={"User-Agent": "pman-docs-import"})
+    req = urllib.request.Request(url, headers={"User-Agent": "tdocs-docs-import"})
     with urllib.request.urlopen(req, timeout=300) as r, open(dest, "wb") as o:
         shutil.copyfileobj(r, o)
 
@@ -41,7 +41,7 @@ def download(url, dest):
 def default_html():
     """Downloads the stable rust-docs package (once per release) and returns its html folder."""
     os.makedirs(CACHE, exist_ok=True)
-    req = urllib.request.Request(CHANNEL, headers={"User-Agent": "pman-docs-import"})
+    req = urllib.request.Request(CHANNEL, headers={"User-Agent": "tdocs-docs-import"})
     toml = urllib.request.urlopen(req, timeout=60).read().decode("utf-8")
     block_key = f"[pkg.rust-docs.target.{TARGET}]"
     if block_key not in toml:

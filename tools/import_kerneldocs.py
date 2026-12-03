@@ -30,7 +30,7 @@ def main():
         if len(text) < 2000:
             print("thin", name, len(text))
             continue
-        # a NAME section makes `pman bonding` find the page (aliases come from it)
+        # a NAME section makes `tdocs bonding` find the page (aliases come from it)
         head, _, rest = text.partition("\n")
         text = head + "\n\n       NAME\n\n       " + name + " - " + title + "\n" + rest
         with open(os.path.join(OUT, name + ".txt"), "w", encoding="utf-8", newline="\n") as f:

@@ -11,11 +11,19 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DOCS = os.path.join(ROOT, "docs")
 
-LABEL_RE = re.compile(r"(Previous|Next|Contents):\s+(\S+)")
+# A footer link is a whole (indented) line naming a page of the same pack. Page text such as program
+# output may contain the same words, so anything else is ignored.
+LABEL_RE = re.compile(r"^[ \t]*(Previous|Next|Contents):[ \t]+(\S+)[ \t]*$")
+
+
+def footer(pack, text):
+    """The footer links in a page's last 12 lines (where the pager looks), as (label, target) pairs."""
+    matches = (LABEL_RE.match(line) for line in text.rstrip().splitlines()[-12:])
+    return [m.groups() for m in matches if m and m.group(2).startswith(pack + ".")]
 
 
 def ids_in(man_dir):
-    """page id -> text, same `man/js.txt` -> `js`, `man/ts/classes.txt` -> `ts.classes` scheme pman uses."""
+    """page id -> text, same `man/js.txt` -> `js`, `man/ts/classes.txt` -> `ts.classes` scheme tdocs uses."""
     out = {}
     for base, _dirs, files in os.walk(man_dir):
         for f in files:
@@ -36,9 +44,8 @@ def check_pack(pack):
     nav = {}  # pid -> {"Previous": id, "Next": id, "Contents": id}
     errors = 0
     for pid, text in pages.items():
-        tail = "\n".join(text.splitlines()[-12:])
         links = {}
-        for label, target in LABEL_RE.findall(tail):
+        for label, target in footer(pack, text):
             links[label] = target
             if target not in pages:
                 print(f"{pack}: {pid} {label}: '{target}' does not exist")

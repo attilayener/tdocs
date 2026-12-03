@@ -2,7 +2,7 @@
 that docs.python.org publishes (python-3.12-docs-text.zip, produced by Sphinx).
 
 Pages: python.<module> (library reference: python.json, python.os.path), python.tutorial-*, python.ref-*
-(language reference), python.howto-*, python.using-*, python.faq-*. `pman python json dumps` jumps to a section.
+(language reference), python.howto-*, python.using-*, python.faq-*. `tdocs python json dumps` jumps to a section.
 """
 import os
 import re
@@ -38,8 +38,8 @@ def source_dir():
 def convert(text, pid, title):
     lines = text.replace("\r\n", "\n").split("\n")
     head = f"{pid.upper()}(1)"
-    pad = max(2, 80 - len(head) * 2 - len("Sandbox manual"))
-    out = [f"{head}{' ' * (pad // 2)}Sandbox manual{' ' * (pad - pad // 2)}{head}", "",
+    pad = max(2, 80 - len(head) * 2 - len("tdocs manual"))
+    out = [f"{head}{' ' * (pad // 2)}tdocs manual{' ' * (pad - pad // 2)}{head}", "",
            IND + "NAME", "", IND + f"{pid} - {title}", ""]
     i = 0
     first = True

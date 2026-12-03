@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Times a few `pman -k` queries against whatever is installed in the real PMAN_HOME (or a given one).
-# Usage: tools/bench.sh [pman_home]
+# Times a few `tdocs -k` queries against whatever is installed in the real TDOCS_HOME (or a given one).
+# Usage: tools/bench.sh [tdocs_home]
 set -euo pipefail
-BIN="${PMAN_BIN:-./target/release/pman.exe}"
-[ -x "$BIN" ] || BIN="./target/release/pman"
-if [ $# -ge 1 ]; then export PMAN_HOME="$1"; fi
+BIN="${TDOCS_BIN:-./target/release/tdocs.exe}"
+[ -x "$BIN" ] || BIN="./target/release/tdocs"
+if [ $# -ge 1 ]; then export TDOCS_HOME="$1"; fi
 
 queries=(
   "list comprehension"
@@ -15,7 +15,7 @@ queries=(
   "fs.readFile"
 )
 
-echo "pman reindex (ensure every pack has search.idx)..."
+echo "tdocs reindex (ensure every pack has search.idx)..."
 "$BIN" reindex >/dev/null 2>&1 || true
 
 printf "%-28s %8s %8s %8s\n" query run1 run2 run3

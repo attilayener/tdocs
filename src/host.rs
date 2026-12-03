@@ -1,5 +1,5 @@
-//! Talking to a host application that embeds pman (the Android app). The host starts pman with
-//! `PMAN_HOST` set; pman asks it for things it cannot do itself by printing a private escape
+//! Talking to a host application that embeds tdocs (the Android app). The host starts tdocs with
+//! `TDOCS_HOST` set; tdocs asks it for things it cannot do itself by printing a private escape
 //! sequence, `ESC ] 7770 ; <command> BEL`, which the host's terminal view picks up:
 //!
 //!   install <pack id>      download and install a doc pack; the host types back `ok` or `err <why>` + Enter
@@ -10,7 +10,7 @@ use crossterm::terminal;
 use std::io::{self, Write};
 
 pub fn active() -> bool {
-    std::env::var_os("PMAN_HOST").is_some()
+    crate::pack::env_var("HOST").is_some()
 }
 
 pub fn emit(cmd: &str) {

@@ -276,7 +276,7 @@ impl Index {
         starts.or(ends).or(contains)
     }
 
-    /// Matching (page, section, score) across the pages of a topic for `pman ts generics`, best
+    /// Matching (page, section, score) across the pages of a topic for `tdocs ts generics`, best
     /// first: exact title 4, ends-with-.name 3, prefix 2, contains 1; shorter titles win ties.
     pub fn find_in_topic(&self, topic: &str, q: &str) -> Vec<(String, usize, i32)> {
         let mut cands = self.sub_pages(topic);
@@ -313,7 +313,7 @@ impl Index {
     }
 
     /// Candidate pages for `tokens`: pages of packs with a `search.idx` are narrowed through it,
-    /// everything else (packs without one, `PMAN_DOCS` scans) is scanned in full.
+    /// everything else (packs without one, `TDOCS_DOCS` scans) is scanned in full.
     fn candidate_pages(&self, tokens: &[String]) -> Option<Vec<&Page>> {
         let any_short = tokens.iter().any(|t| t.chars().count() < 2);
         if any_short {
@@ -418,7 +418,7 @@ impl Index {
     }
 
     /// Curated bonus so a language's own reference beats duplicate coverage elsewhere (w3s repeats
-    /// python/js/css/html; tldr/cmd is terse). Local notes (`pman add`) are not in this table and
+    /// python/js/css/html; tldr/cmd is terse). Local notes (`tdocs add`) are not in this table and
     /// get the default, highest, bonus.
     fn topic_bonus(topic: &str) -> i32 {
         const HIGH: [&str; 6] = ["py", "python", "js", "ts", "rust", "go"];
@@ -712,7 +712,18 @@ fn edit_distance(a: &str, b: &str, cap: usize) -> usize {
 
 // ---- parsing ----------------------------------------------------------------------------------
 
+/// Packs built before the rename carry the old name in the middle of their header line. Same width,
+/// so the columns stay where they were.
+fn current_header(text: &str) -> std::borrow::Cow<'_, str> {
+    let end = text.find(char::from(10)).unwrap_or(text.len());
+    if !text[..end].contains("Sandbox manual") {
+        return text.into();
+    }
+    format!("{}{}", text[..end].replacen("Sandbox manual", " tdocs manual ", 1), &text[end..]).into()
+}
+
 fn parse(id: &str, text: &str) -> Body {
+    let text = current_header(text);
     let raw: Vec<&str> = text.split('\n').collect();
     let mut p = Body::default();
     // 0 = blank/none, 1 = flowing text, 2 = bullet/quote (takes continuations), 3 = verbatim
@@ -924,7 +935,7 @@ pub fn build_bundle(pack_dir: &Path) -> io::Result<()> {
 }
 
 /// (Re)builds `search.idx` for an already-installed pack (its `man/` folder is gone; read the
-/// pages back out of `bundle.txt`/`bundle.json`). Used by `pman reindex` and lazily on the first
+/// pages back out of `bundle.txt`/`bundle.json`). Used by `tdocs reindex` and lazily on the first
 /// `-k` against a pack installed before this feature existed.
 pub fn reindex_installed(pack_dir: &Path) -> io::Result<()> {
     let text = fs::read_to_string(pack_dir.join("bundle.json"))?;
@@ -947,7 +958,7 @@ mod tests {
 
     fn temp_pack(pages: &[(&str, &str)]) -> PathBuf {
         let n = N.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("pman_idx_test_{}_{n}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tdocs_idx_test_{}_{n}", std::process::id()));
         let man = dir.join("man");
         fs::create_dir_all(&man).unwrap();
         for (id, text) in pages {

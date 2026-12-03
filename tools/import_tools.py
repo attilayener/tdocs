@@ -82,8 +82,8 @@ VIM_FILES = ["help", "index", "intro", "quickref", "motion", "change", "insert",
 def vim_page(name, raw):
     out = []
     h = f"VIM.{name.upper().replace('_', '-')}(1)"
-    pad = max(2, 80 - len(h) * 2 - len("Sandbox manual"))
-    out += [f"{h}{' ' * (pad // 2)}Sandbox manual{' ' * (pad - pad // 2)}{h}", ""]
+    pad = max(2, 80 - len(h) * 2 - len("tdocs manual"))
+    out += [f"{h}{' ' * (pad // 2)}tdocs manual{' ' * (pad - pad // 2)}{h}", ""]
     lines = raw.split("\n")
     in_code = False
     para = []

@@ -1,4 +1,6 @@
-//! Markdown to pman page text, and `pman add`: turns a .md file or a folder of them into a local pack.
+//! Markdown to tdocs page text, and `tdocs add`: turns a .md/.html/.pdf file (or a folder of them)
+//! into a local pack. HTML/PDF conversion itself lives in `html.rs`/`pdf.rs`; this module owns
+//! file collection, per-extension dispatch, and the markdown converter.
 //!
 //! Output follows the page format of `index.rs`: a header line, then 7-space-indented text. Headings
 //! carry an invisible `\u{2}` marker so any case/wording is recognised as a section.
@@ -7,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const HEADING_MARK: char = '\u{2}';
-const IND: &str = "       ";
+pub(crate) const IND: &str = "       ";
 
 /// One converted note.
 pub struct Note {
@@ -15,7 +17,8 @@ pub struct Note {
     pub text: String,
 }
 
-/// Collects the `.md` files under `src` (a file or a folder), skipping hidden and dependency dirs.
+/// Collects the `.md`/`.html`/`.pdf` files under `src` (a file or a folder), skipping hidden and
+/// dependency dirs.
 pub fn find_files(src: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if src.is_file() {
@@ -33,7 +36,7 @@ pub fn find_files(src: &Path) -> Vec<PathBuf> {
                 if !name.starts_with('.') && name != "node_modules" && name != "target" {
                     walk(&path, out);
                 }
-            } else if !name.starts_with('.') && matches!(ext(&path).as_str(), "md" | "markdown") {
+            } else if !name.starts_with('.') && matches!(ext(&path).as_str(), "md" | "markdown" | "html" | "htm" | "pdf") {
                 out.push(path);
             }
         }
@@ -200,23 +203,91 @@ pub fn convert(src: &str, label: &str, stem: &str) -> String {
     while out.last().map_or(false, |l| l.is_empty()) {
         out.pop();
     }
-    if !out.iter().any(|l| l.contains(HEADING_MARK)) {
-        let title = fm_title.unwrap_or_else(|| stem.to_string());
+    let title = fm_title.unwrap_or_else(|| stem.to_string());
+    ensure_title_heading(&mut out, &title);
+    collapse_blanks(&format!("{label}\n\n{}\n", out.join("\n")))
+}
+
+/// Inserts a `{title}` heading at the top of `out` when it has none, or when content precedes
+/// its first heading (so every note's first line is a heading, no matter what the source has).
+pub(crate) fn ensure_title_heading(out: &mut Vec<String>, title: &str) {
+    let has_heading = out.iter().any(|l| l.contains(HEADING_MARK));
+    let starts_with_heading = out.first().map_or(false, |l| l.contains(HEADING_MARK));
+    if !has_heading || !starts_with_heading {
         let mut with = vec![format!("{IND}{HEADING_MARK}{title}"), String::new()];
-        with.append(&mut out);
-        out = with;
-    } else if !out.first().map_or(false, |l| l.contains(HEADING_MARK)) {
-        // text before the first heading: title it first
-        let title = fm_title.unwrap_or_else(|| stem.to_string());
-        let mut with = vec![format!("{IND}{HEADING_MARK}{title}"), String::new()];
-        with.append(&mut out);
-        out = with;
+        with.append(out);
+        *out = with;
     }
-    let mut text = format!("{label}\n\n{}\n", out.join("\n"));
+}
+
+/// Collapses runs of 3+ newlines down to 2 (a single blank line between blocks).
+pub(crate) fn collapse_blanks(text: &str) -> String {
+    let mut text = text.to_string();
     while text.contains("\n\n\n") {
         text = text.replace("\n\n\n", "\n\n");
     }
     text
+}
+
+/// Decodes one HTML entity (named or numeric, e.g. `&amp;`, `&#39;`, `&#x27;`) starting at `s[0]
+/// == '&'`; returns the decoded char and how many source chars it consumed, or `None`.
+fn decode_entity(s: &[char]) -> Option<(char, usize)> {
+    if s.first() != Some(&'&') {
+        return None;
+    }
+    let rest: String = s.iter().take(12).collect();
+    // The XML-safe five plus the common HTML5 prose entities real-world pages actually use
+    // (smart quotes, dashes, ellipsis); the full 2000+-entry HTML5 table is out of scope here.
+    let named = [
+        ("&lt;", '<'),
+        ("&gt;", '>'),
+        ("&amp;", '&'),
+        ("&nbsp;", ' '),
+        ("&quot;", '"'),
+        ("&apos;", '\''),
+        ("&rsquo;", '\u{2019}'),
+        ("&lsquo;", '\u{2018}'),
+        ("&rdquo;", '\u{201d}'),
+        ("&ldquo;", '\u{201c}'),
+        ("&mdash;", '\u{2014}'),
+        ("&ndash;", '\u{2013}'),
+        ("&hellip;", '\u{2026}'),
+        ("&trade;", '\u{2122}'),
+        ("&copy;", '\u{a9}'),
+        ("&reg;", '\u{ae}'),
+        ("&deg;", '\u{b0}'),
+    ];
+    if let Some((e, r)) = named.iter().find(|(e, _)| rest.starts_with(e)) {
+        return Some((*r, e.chars().count()));
+    }
+    let body = rest.strip_prefix("&#")?;
+    let (hex, digits) = if let Some(d) = body.strip_prefix(['x', 'X']) { (true, d) } else { (false, body) };
+    let end = digits.find(|c: char| if hex { !c.is_ascii_hexdigit() } else { !c.is_ascii_digit() }).unwrap_or(digits.len());
+    if end == 0 || digits.as_bytes().get(end) != Some(&b';') {
+        return None;
+    }
+    let num = u32::from_str_radix(&digits[..end], if hex { 16 } else { 10 }).ok()?;
+    let ch = char::from_u32(num)?;
+    Some((ch, 2 + usize::from(hex) + end + 1))
+}
+
+/// Decodes every HTML entity in `s`.
+pub(crate) fn decode_entities(s: &str) -> String {
+    let c: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < c.len() {
+        if c[i] == '&' {
+            if let Some((ch, n)) = decode_entity(&c[i..]) {
+                out.push(ch);
+                i += n;
+                continue;
+            }
+        }
+        out.push(c[i]);
+        i += 1;
+    }
+    out
 }
 
 /// `(depth, marker, text)` of a list item line: `-`/`*`/`+` become `*`, `1.`/`1)` stay numbered.
@@ -350,11 +421,9 @@ fn inline_plain(s: &str) -> String {
                 }
             }
             '&' => {
-                let rest: String = c[i..].iter().take(8).collect();
-                let ent = [("&lt;", '<'), ("&gt;", '>'), ("&amp;", '&'), ("&nbsp;", ' '), ("&quot;", '"')];
-                if let Some((e, r)) = ent.iter().find(|(e, _)| rest.starts_with(e)) {
-                    out.push(*r);
-                    i += e.len();
+                if let Some((ch, n)) = decode_entity(&c[i..]) {
+                    out.push(ch);
+                    i += n;
                 } else {
                     out.push('&');
                     i += 1;
@@ -401,18 +470,33 @@ fn link_at(c: &[char], i: usize) -> Option<(String, usize)> {
     Some((label, end + 1))
 }
 
-/// Converts `src` (file or folder) into notes. Single file: one note slugged `""`; folder: one per file.
-pub fn convert_source(src: &Path, name: &str) -> Vec<Note> {
+/// Converts `src` (file or folder, possibly a mix of `.md`/`.html`/`.pdf`) into notes. Single
+/// file: one note slugged `""`; folder: one per file. A file that fails to convert (e.g. a
+/// scanned/image-only PDF) is skipped with its reason noted, rather than aborting the whole
+/// import; only an all-files-failed folder is a hard error.
+pub fn convert_source(src: &Path, name: &str) -> Result<Vec<Note>, String> {
     let files = find_files(src);
     let single = src.is_file();
     let mut notes: Vec<Note> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
     for f in files {
         let rel = if single { PathBuf::from(f.file_name().unwrap_or_default()) } else { f.strip_prefix(src).unwrap_or(&f).to_path_buf() };
-        let Ok(bytes) = fs::read(&f) else { continue };
-        let source = String::from_utf8_lossy(&bytes);
         let stem = f.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         let label = format!("{:<40}{name}", rel.to_string_lossy().replace('\\', "/"));
-        let text = convert(&source, &label, &stem);
+        let result = match ext(&f).as_str() {
+            "html" | "htm" => fs::read(&f)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| crate::html::convert(&String::from_utf8_lossy(&bytes), &label, &stem)),
+            "pdf" => crate::pdf::convert(&f, &label, &stem),
+            _ => fs::read(&f).map(|bytes| convert(&String::from_utf8_lossy(&bytes), &label, &stem)).map_err(|e| e.to_string()),
+        };
+        let text = match result {
+            Ok(text) => text,
+            Err(e) => {
+                errors.push(format!("{}: {e}", rel.display()));
+                continue;
+            }
+        };
         let mut slug = if single { String::new() } else { slug(&rel) };
         if !single {
             if slug.is_empty() {
@@ -427,5 +511,15 @@ pub fn convert_source(src: &Path, name: &str) -> Vec<Note> {
         }
         notes.push(Note { slug, text });
     }
-    notes
+    if notes.is_empty() {
+        return Err(if errors.is_empty() {
+            format!("no .md/.html/.pdf files in {}", src.display())
+        } else {
+            errors.join("\n")
+        });
+    }
+    for e in &errors {
+        eprintln!("tdocs: skipped {e}");
+    }
+    Ok(notes)
 }

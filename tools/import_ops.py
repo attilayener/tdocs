@@ -9,7 +9,7 @@
     rocky       Rocky Linux documentation (CC BY-SA 4.0): admin guides and books
     ubuntu      Ubuntu Server documentation (CC BY-SA 3.0): how-to, explanation, reference
 
-Pages are <pack>.<name> (pman k8s pods, pman shellcheck sc2086)."""
+Pages are <pack>.<name> (tdocs k8s pods, tdocs shellcheck sc2086)."""
 import os
 import re
 import shutil
