@@ -13,6 +13,33 @@ struct Edge {
     label: String,
 }
 
+#[derive(Clone, Copy)]
+enum Direction {
+    LeftRight,
+    RightLeft,
+    TopDown,
+    BottomTop,
+}
+
+impl Direction {
+    fn down(self) -> bool {
+        matches!(self, Self::TopDown | Self::BottomTop)
+    }
+
+    fn reversed(self) -> bool {
+        matches!(self, Self::RightLeft | Self::BottomTop)
+    }
+
+    fn arrow(self) -> &'static str {
+        match self {
+            Self::LeftRight => "───►",
+            Self::RightLeft => "◄───",
+            Self::TopDown => "▼",
+            Self::BottomTop => "▲",
+        }
+    }
+}
+
 /// Draws the source of a `graph` or `flowchart` block as text lines, or `None` when the block holds
 /// anything other than plain nodes and links (subgraphs, styles, other diagram types).
 pub fn flowchart(source: &str) -> Option<Vec<String>> {
@@ -21,9 +48,11 @@ pub fn flowchart(source: &str) -> Option<Vec<String>> {
     if !matches!(head.next()?, "graph" | "flowchart") {
         return None;
     }
-    let down = match head.next().unwrap_or("TD").trim_end_matches(';') {
-        "LR" => false,
-        "TD" | "TB" => true,
+    let direction = match head.next().unwrap_or("TD").trim_end_matches(';') {
+        "LR" => Direction::LeftRight,
+        "RL" => Direction::RightLeft,
+        "TD" | "TB" => Direction::TopDown,
+        "BT" => Direction::BottomTop,
         _ => return None,
     };
     let mut ids: Vec<String> = Vec::new();
@@ -60,13 +89,16 @@ pub fn flowchart(source: &str) -> Option<Vec<String>> {
     if labels.is_empty() {
         return None;
     }
-    if let Some(order) = chain(labels.len(), &edges) {
+    if let Some(mut order) = chain(labels.len(), &edges) {
+        if direction.reversed() {
+            order.reverse();
+        }
         let plain = edges.iter().all(|e| e.label.is_empty());
-        if plain && down {
-            return Some(stacked(&order, &labels));
+        if plain && direction.down() {
+            return Some(stacked(&order, &labels, direction.arrow()));
         }
         if plain && order.iter().map(|&n| width(&labels[n]) + 4).sum::<usize>() + (order.len() - 1) * 4 <= MAX_WIDTH {
-            return Some(side_by_side(&order, &labels));
+            return Some(side_by_side(&order, &labels, direction.arrow()));
         }
     }
     if edges.is_empty() {
@@ -136,13 +168,13 @@ fn chain(count: usize, edges: &[Edge]) -> Option<Vec<usize>> {
     (order.len() == count).then_some(order)
 }
 
-fn side_by_side(order: &[usize], labels: &[String]) -> Vec<String> {
+fn side_by_side(order: &[usize], labels: &[String], arrow: &str) -> Vec<String> {
     let mut rows = vec![String::new(), String::new(), String::new()];
     for (i, &n) in order.iter().enumerate() {
         let bar = "─".repeat(width(&labels[n]) + 2);
         if i > 0 {
             rows[0].push_str("    ");
-            rows[1].push_str("───►");
+            rows[1].push_str(arrow);
             rows[2].push_str("    ");
         }
         rows[0].push_str(&format!("┌{bar}┐"));
@@ -152,12 +184,12 @@ fn side_by_side(order: &[usize], labels: &[String]) -> Vec<String> {
     rows
 }
 
-fn stacked(order: &[usize], labels: &[String]) -> Vec<String> {
+fn stacked(order: &[usize], labels: &[String], arrow: &str) -> Vec<String> {
     let inner = order.iter().map(|&n| width(&labels[n])).max().unwrap_or(0) + 2;
     let mut rows = Vec::new();
     for (i, &n) in order.iter().enumerate() {
         if i > 0 {
-            rows.push(format!("{}▼", " ".repeat(inner / 2 + 1)));
+            rows.push(format!("{}{}", " ".repeat(inner / 2 + 1), arrow));
         }
         let pad = inner - 1 - width(&labels[n]);
         rows.push(format!("┌{}┐", "─".repeat(inner)));
@@ -207,8 +239,32 @@ mod tests {
     }
 
     #[test]
+    fn right_to_left_chains_keep_the_arrows_pointing_left() {
+        let drawn = flowchart("graph RL\n A[Add] --> B[Pack] --> C[Read]").unwrap();
+        assert_eq!(drawn, [
+            "┌──────┐    ┌──────┐    ┌─────┐",
+            "│ Read │◄───│ Pack │◄───│ Add │",
+            "└──────┘    └──────┘    └─────┘",
+        ]);
+    }
+
+    #[test]
+    fn bottom_to_top_chains_keep_the_arrows_pointing_up() {
+        let drawn = flowchart("flowchart BT\n A[Add file] --> B[Pack]").unwrap();
+        assert_eq!(drawn, [
+            "┌──────────┐",
+            "│ Pack     │",
+            "└──────────┘",
+            "      ▲",
+            "┌──────────┐",
+            "│ Add file │",
+            "└──────────┘",
+        ]);
+    }
+
+    #[test]
     fn what_it_cannot_draw_is_refused() {
-        for source in ["sequenceDiagram\n A->>B: hi", "graph LR\n subgraph x\n A-->B\n end", "graph RL\n A-->B", "graph LR\n style A fill:red", "graph LR", ""] {
+        for source in ["sequenceDiagram\n A->>B: hi", "graph LR\n subgraph x\n A-->B\n end", "graph XZ\n A-->B", "graph LR\n style A fill:red", "graph LR", ""] {
             assert_eq!(flowchart(source), None, "{source:?}");
         }
     }
