@@ -222,59 +222,90 @@ pub fn convert_marked(src: &str, label: &str, stem: &str) -> String {
     collapse_blanks(&format!("{label}\n\n{}\n", out.join("\n")))
 }
 
+/// True for a line that opens or closes a fenced code block.
+fn is_fence(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with("```") || t.starts_with("~~~")
+}
+
 /// Removes `[^label]: note` definitions from the body and returns them in order, with any
-/// indented continuation lines joined to the note.
+/// indented continuation lines joined to the note. Code blocks are left alone.
 fn extract_footnotes(body: &str) -> (String, Vec<(String, String)>) {
     let mut notes = Vec::new();
     let mut kept = Vec::new();
+    let mut fenced = false;
     let mut lines = body.lines().peekable();
     while let Some(line) = lines.next() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix("[^") {
-            if let Some((label, note)) = rest.split_once("]:") {
-                if !label.trim().is_empty() {
-                    let mut note = note.trim().to_string();
-                    while let Some(next) = lines.peek() {
-                        if next.starts_with("   ") || next.starts_with('\t') {
-                            note.push(' ');
-                            note.push_str(next.trim());
-                            lines.next();
-                        } else {
-                            break;
-                        }
-                    }
-                    notes.push((label.trim().to_string(), note));
-                    continue;
-                }
-            }
+        if is_fence(line) {
+            fenced = !fenced;
         }
-        kept.push(line);
+        let definition = line.trim().strip_prefix("[^").and_then(|rest| rest.split_once("]:")).filter(|(label, _)| !fenced && !label.trim().is_empty());
+        let Some((label, note)) = definition else {
+            kept.push(line);
+            continue;
+        };
+        let mut note = note.trim().to_string();
+        while let Some(next) = lines.peek().filter(|next| (next.starts_with("   ") || next.starts_with('\t')) && !is_fence(next)) {
+            note.push(' ');
+            note.push_str(next.trim());
+            lines.next();
+        }
+        notes.push((label.trim().to_string(), note));
     }
     (kept.join("\n"), notes)
 }
 
-/// Replaces `[^label]` in the body with its number, leaving unknown labels as they were.
+/// Replaces `[^label]` in the text with its number, leaving unknown labels and code as they were.
 fn number_footnote_refs(body: &str, notes: &[(String, String)]) -> String {
-    let c: Vec<char> = body.chars().collect();
+    if notes.is_empty() {
+        return body.to_string();
+    }
+    let mut fenced = false;
+    let lines: Vec<String> = body
+        .lines()
+        .map(|line| {
+            if is_fence(line) {
+                fenced = !fenced;
+                return line.to_string();
+            }
+            if fenced {
+                return line.to_string();
+            }
+            // every other stretch between backticks is code, unless the last backtick has no partner
+            let parts: Vec<&str> = line.split('`').collect();
+            let numbered: Vec<String> = parts
+                .iter()
+                .enumerate()
+                .map(|(i, part)| if i % 2 == 1 && i + 1 < parts.len() { part.to_string() } else { number_in(part, notes) })
+                .collect();
+            numbered.join("`")
+        })
+        .collect();
+    lines.join("\n")
+}
+
+fn number_in(text: &str, notes: &[(String, String)]) -> String {
     let mut out = String::new();
-    let mut i = 0;
-    while i < c.len() {
-        if c[i] == '[' && c.get(i + 1) == Some(&'^') {
-            if let Some(end) = (i + 2..c.len()).find(|&j| c[j] == ']') {
-                let label: String = c[i + 2..end].iter().collect();
-                if let Some(at) = notes.iter().position(|(name, _)| *name == label) {
-                    if out.chars().last().is_some_and(|c| c.is_alphanumeric()) {
-                        out.push(' ');
-                    }
-                    out.push_str(&format!("[{}]", at + 1));
-                    i = end + 1;
-                    continue;
+    let mut rest = text;
+    while let Some(at) = rest.find("[^") {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let found = rest[2..].find(']').and_then(|end| Some((end, notes.iter().position(|(name, _)| name == &rest[2..2 + end])?)));
+        match found {
+            Some((end, number)) => {
+                if out.chars().last().is_some_and(|c| c.is_alphanumeric()) {
+                    out.push(' ');
                 }
+                out.push_str(&format!("[{}]", number + 1));
+                rest = &rest[end + 3..];
+            }
+            None => {
+                out.push_str("[^");
+                rest = &rest[2..];
             }
         }
-        out.push(c[i]);
-        i += 1;
     }
+    out.push_str(rest);
     out
 }
 
@@ -593,6 +624,15 @@ mod tests {
         assert!(page.contains("[1]: first note"), "{page:?}");
         assert!(page.contains("[2]: second note with a second line"), "{page:?}");
         assert!(!page.contains("[^1]:"), "{page:?}");
+    }
+
+    #[test]
+    fn footnote_syntax_inside_code_is_left_alone() {
+        let page = convert("Real[^1].\n\n```\n[^1]: inside code\nlet r = \"[^1]\";\n```\n\nInline `a[^1]b`.\n\n[^1]: the note\n", "label", "stem");
+        for part in ["Real [1].", "[^1]: inside code", "let r = \"[^1]\";", "Inline a[^1]b.", "[1]: the note"] {
+            assert!(page.contains(part), "{part:?} missing in\n{page}");
+        }
+        assert!(!page.contains("[2]"), "{page}");
     }
 
     #[test]
