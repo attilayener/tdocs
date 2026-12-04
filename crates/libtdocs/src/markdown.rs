@@ -1,7 +1,7 @@
 //! Markdown to page text.
 
 use crate::format::{collapse_blanks, decode_entity, ensure_title_heading, table, HEADING_MARK, IND};
-use crate::style::{self, strip, wrap, BOLD, CODE, ITALIC, PICTURE};
+use crate::style::{self, strip, wrap, BOLD, CODE, ITALIC, LINK_LABEL, LINK_TARGET, PICTURE};
 
 
 /// Converts one markdown source. `label` goes in the header line; `stem` titles notes without a heading.
@@ -414,7 +414,20 @@ fn inline_plain(s: &str) -> String {
                 }
             }
             '[' => {
-                if let Some((label, end)) = link_at(&c, i) {
+                if c.get(i + 1) == Some(&'[') {
+                    if let Some((target, label, end)) = wiki_link(&c, i) {
+                        out.push(LINK_TARGET.0);
+                        out.push_str(&target);
+                        out.push(LINK_TARGET.1);
+                        out.push(LINK_LABEL.0);
+                        out.push_str(&inline_plain(&label));
+                        out.push(LINK_LABEL.1);
+                        i = end;
+                    } else {
+                        out.push(ch);
+                        i += 1;
+                    }
+                } else if let Some((label, end)) = link_at(&c, i) {
                     out.push_str(&inline_plain(&label));
                     i = end;
                 } else {
@@ -516,9 +529,30 @@ fn link_at(c: &[char], i: usize) -> Option<(String, usize)> {
     Some((label, end + 1))
 }
 
+/// `[[target|label]]` starting at `c[i] == '['`: the target, the label and the index after it.
+fn wiki_link(c: &[char], i: usize) -> Option<(String, String, usize)> {
+    let end = (i + 2..c.len().checked_sub(1)?).find(|&j| c[j] == ']' && c[j + 1] == ']')?;
+    let inside: String = c[i + 2..end].iter().collect();
+    let (target, label) = match inside.split_once('|') {
+        Some((target, label)) => (target.trim(), label.trim()),
+        None => {
+            let target = inside.split_once('#').map_or(inside.as_str(), |(t, _)| t).trim();
+            (target, target)
+        }
+    };
+    (!target.is_empty() && !label.is_empty()).then(|| (target.to_string(), label.to_string(), end + 2))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wiki_links_show_their_label_instead_of_the_target() {
+        assert_eq!(inline("see [[compaction-scheduler|the scheduler note]] now"), "see the scheduler note now");
+        assert_eq!(inline("see [[notes#section]]"), "see notes");
+        assert_eq!(inline("[[broken|]]"), "[[broken|]]");
+    }
 
     #[test]
     fn lists_keep_their_shape_inside_callouts_and_quotes() {
