@@ -14,6 +14,8 @@ pub fn convert(src: &str, label: &str, stem: &str) -> String {
 pub fn convert_marked(src: &str, label: &str, stem: &str) -> String {
     let src: String = src.chars().filter(|&c| !style::is_mark(c)).collect();
     let (fm_title, body) = front_matter(&src);
+    let (body, footnotes) = extract_footnotes(&body);
+    let body = number_footnote_refs(&body, &footnotes);
     let mut out: Vec<String> = Vec::new();
     let mut para: Vec<String> = Vec::new();
     let mut in_code = false;
@@ -205,12 +207,75 @@ pub fn convert_marked(src: &str, label: &str, stem: &str) -> String {
     }
     draw_table(&mut out, &mut rows);
     flush(&mut out, &mut para);
+    if !footnotes.is_empty() {
+        heading(&mut out, "Footnotes");
+        for (i, (_, note)) in footnotes.iter().enumerate() {
+            out.push(format!("{IND}[{}]: {}", i + 1, inline_marked(note)));
+            out.push(String::new());
+        }
+    }
     while out.last().map_or(false, |l| l.is_empty()) {
         out.pop();
     }
     let title = fm_title.unwrap_or_else(|| stem.to_string());
     ensure_title_heading(&mut out, &title);
     collapse_blanks(&format!("{label}\n\n{}\n", out.join("\n")))
+}
+
+/// Removes `[^label]: note` definitions from the body and returns them in order, with any
+/// indented continuation lines joined to the note.
+fn extract_footnotes(body: &str) -> (String, Vec<(String, String)>) {
+    let mut notes = Vec::new();
+    let mut kept = Vec::new();
+    let mut lines = body.lines().peekable();
+    while let Some(line) = lines.next() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("[^") {
+            if let Some((label, note)) = rest.split_once("]:") {
+                if !label.trim().is_empty() {
+                    let mut note = note.trim().to_string();
+                    while let Some(next) = lines.peek() {
+                        if next.starts_with("   ") || next.starts_with('\t') {
+                            note.push(' ');
+                            note.push_str(next.trim());
+                            lines.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    notes.push((label.trim().to_string(), note));
+                    continue;
+                }
+            }
+        }
+        kept.push(line);
+    }
+    (kept.join("\n"), notes)
+}
+
+/// Replaces `[^label]` in the body with its number, leaving unknown labels as they were.
+fn number_footnote_refs(body: &str, notes: &[(String, String)]) -> String {
+    let c: Vec<char> = body.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < c.len() {
+        if c[i] == '[' && c.get(i + 1) == Some(&'^') {
+            if let Some(end) = (i + 2..c.len()).find(|&j| c[j] == ']') {
+                let label: String = c[i + 2..end].iter().collect();
+                if let Some(at) = notes.iter().position(|(name, _)| *name == label) {
+                    if out.chars().last().is_some_and(|c| c.is_alphanumeric()) {
+                        out.push(' ');
+                    }
+                    out.push_str(&format!("[{}]", at + 1));
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(c[i]);
+        i += 1;
+    }
+    out
 }
 
 /// The page line standing for a picture.
@@ -519,6 +584,16 @@ fn link_at(c: &[char], i: usize) -> Option<(String, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn footnotes_become_numbered_references_and_a_section() {
+        let page = convert("Text[^1] and more[^note].\n\n[^1]: first note\n[^note]: second note with\n   a second line\n", "label", "stem");
+        assert!(page.contains("Text [1] and more [2]."), "{page:?}");
+        assert!(page.contains("Footnotes"), "{page:?}");
+        assert!(page.contains("[1]: first note"), "{page:?}");
+        assert!(page.contains("[2]: second note with a second line"), "{page:?}");
+        assert!(!page.contains("[^1]:"), "{page:?}");
+    }
 
     #[test]
     fn lists_keep_their_shape_inside_callouts_and_quotes() {
