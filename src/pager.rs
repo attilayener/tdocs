@@ -528,7 +528,7 @@ impl<'a> Pager<'a> {
             for picture in pictures.iter().filter(|p| p.line == line) {
                 for cells in crate::picture::cells(folder, &picture.src, columns, height).unwrap_or_default() {
                     self.art.insert(self.rows.len(), cells);
-                    self.rows.push(Row { text: String::new(), line, kind: Kind::Normal, styles: Vec::new() });
+                    self.rows.push(Row { text: String::new(), line, kind: Kind::Normal, styles: Vec::new(), links: Vec::new() });
                 }
             }
         }
@@ -957,6 +957,10 @@ impl<'a> Pager<'a> {
     /// A double click on `column` of a row.
     fn activate(&mut self, row: usize, column: usize) -> bool {
         let chars: Vec<char> = self.rows[row].text.chars().collect();
+        if let Some((_, _, target)) = self.rows[row].links.iter().find(|&&(start, end, _)| start <= column && column < end) {
+            self.go = Some(Nav::Open(target.clone(), self.cursor));
+            return true;
+        }
         if let Some(target) = link_under(&chars, column) {
             self.go = Some(Nav::Open(target, self.cursor));
             return true;

@@ -1,7 +1,7 @@
 //! A page and a width to screen rows. No terminal types: the caller decides colours and drawing.
 
 use crate::format::{char_width, display_width};
-use crate::style::{Range, Style};
+use crate::style::{Link, Range, Style};
 use crate::index::Page;
 
 /// What a row is, so a program can choose how to show it.
@@ -28,6 +28,8 @@ pub struct Row {
     pub kind: Kind,
     /// Styled stretches of the row: `(start, end, style)`, counted in characters.
     pub styles: Vec<(usize, usize, Style)>,
+    /// Wiki links of the row: `(start, end, target)`, counted in characters.
+    pub links: Vec<(usize, usize, String)>,
 }
 
 /// A piece of a row, and whether a search mark covers it.
@@ -78,6 +80,31 @@ pub fn row_spans(row: &Row, marks: &[(usize, usize)]) -> Vec<(Span, Vec<Style>)>
         at = end;
     }
     out
+}
+
+/// The wiki links of each wrapped row, from those of the line it was wrapped from.
+fn row_links(line: &str, pieces: &[String], links: &[&Link]) -> Vec<Vec<(usize, usize, String)>> {
+    let source: Vec<char> = line.chars().collect();
+    let mut from = 0;
+    pieces
+        .iter()
+        .map(|piece| {
+            let mut content = piece.trim_start();
+            if from > 0 {
+                content = content.strip_prefix("▌ ").unwrap_or(content);
+            }
+            let lead = piece.chars().count() - content.chars().count();
+            let content: Vec<char> = content.chars().collect();
+            let found = (from..source.len()).find(|&at| source[at..].starts_with(&content[..]));
+            let Some(start) = found.filter(|_| !content.is_empty()) else { return Vec::new() };
+            from = start + content.len();
+            links
+                .iter()
+                .filter(|l| l.start < from && l.end > start)
+                .map(|l| (l.start.max(start) - start + lead, l.end.min(from) - start + lead, l.target.clone()))
+                .collect()
+        })
+        .collect()
 }
 
 /// The styles of each wrapped row, from those of the line it was wrapped from.
@@ -179,7 +206,7 @@ fn narrow_table(lines: &[String], first: usize, width: usize, ranges: &[Range], 
     let widths: Vec<usize> = natural.iter().map(|&w| w.min(low)).collect();
     let pad = " ".repeat(indent);
     let rule = format!("{pad}{}", widths.iter().map(|&w| "─".repeat(w)).collect::<Vec<_>>().join("─┼─"));
-    let plain = |text: String, line: usize| Row { text, line, kind: Kind::Normal, styles: Vec::new() };
+    let plain = |text: String, line: usize| Row { text, line, kind: Kind::Normal, styles: Vec::new(), links: Vec::new() };
     for (n, cells) in table.iter().enumerate() {
         let line = first + n;
         row_of_line.push(rows.len());
@@ -210,7 +237,7 @@ fn narrow_table(lines: &[String], first: usize, width: usize, ranges: &[Range], 
                 }
                 text.push_str(&" ".repeat(widths[c].saturating_sub(used)));
             }
-            rows.push(Row { text: text.trim_end().to_string(), line, kind: Kind::Normal, styles });
+            rows.push(Row { text: text.trim_end().to_string(), line, kind: Kind::Normal, styles, links: Vec::new() });
         }
         // once rows take several lines each, a rule keeps them apart
         if n > 1 && n + 1 < table.len() && cut.iter().any(|c| c.len() > 1) {
@@ -255,8 +282,10 @@ pub fn layout(page: &Page, width: usize) -> (Vec<Row>, Vec<usize>) {
         let pieces = wrap(line, width - 1);
         let ranges: Vec<&Range> = page.body().extras.styles.iter().filter(|r| r.line == i).collect();
         let styles = if ranges.is_empty() { vec![Vec::new(); pieces.len()] } else { row_styles(line, &pieces, &ranges) };
-        for (piece, styles) in pieces.into_iter().zip(styles) {
-            rows.push(Row { text: piece, line: i, kind, styles });
+        let wiki: Vec<&Link> = page.body().extras.links.iter().filter(|l| l.line == i).collect();
+        let links = if wiki.is_empty() { vec![Vec::new(); pieces.len()] } else { row_links(line, &pieces, &wiki) };
+        for ((piece, styles), links) in pieces.into_iter().zip(styles).zip(links) {
+            rows.push(Row { text: piece, line: i, kind, styles, links });
         }
     }
     (rows, row_of_line)
@@ -330,7 +359,7 @@ mod tests {
         let range = Range { line: 0, start: 8, end: 19, style: Style::Bold };
         let styles = row_styles("  * one two three four", &pieces, &[&range]);
         assert_eq!(styles, [vec![(8, 11, Style::Bold)], vec![(4, 9, Style::Bold)], vec![(4, 5, Style::Bold)]]);
-        let row = Row { text: "ab cd".into(), line: 0, kind: Kind::Normal, styles: vec![(3, 5, Style::Code)] };
+        let row = Row { text: "ab cd".into(), line: 0, kind: Kind::Normal, styles: vec![(3, 5, Style::Code)], links: Vec::new() };
         let cut: Vec<(String, Vec<Style>)> = row_spans(&row, &[(1, 4)]).into_iter().map(|(s, st)| (s.text, st)).collect();
         assert_eq!(cut, [("a".into(), vec![]), ("b ".into(), vec![]), ("c".into(), vec![Style::Code]), ("d".into(), vec![Style::Code])]);
     }
@@ -349,6 +378,13 @@ mod tests {
         assert_eq!(row_of_line.len(), 4);
         assert_eq!(rows[row_of_line[2]].styles, [(10, 16, Style::Bold)]);
         assert!(!narrow_table(&lines, 0, 9, &[], &mut rows, &mut row_of_line));
+    }
+
+    #[test]
+    fn wiki_links_stay_on_their_piece_of_a_wrapped_row() {
+        let piece = String::from("see my notes");
+        let link = Link { line: 0, start: 4, end: 12, target: String::from("notes") };
+        assert_eq!(row_links("see my notes", &[piece], &[&link]), [vec![(4, 12, String::from("notes"))]]);
     }
 
     #[test]
