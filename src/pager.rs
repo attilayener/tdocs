@@ -1098,7 +1098,7 @@ impl<'a> Pager<'a> {
             Kind::Heading => queue!(out, SetAttribute(Attribute::Bold), SetForegroundColor(Color::Yellow))?,
             Kind::Dim => queue!(out, SetForegroundColor(Color::DarkGrey))?,
             Kind::Callout => queue!(out, SetForegroundColor(Color::Cyan))?,
-            Kind::Normal => {}
+            Kind::Normal | Kind::Code => {}
         }
         if let Some(cells) = self.art.get(&ri) {
             queue!(out, SetAttribute(Attribute::Reset), ResetColor, Print("  "))?;
@@ -1109,11 +1109,35 @@ impl<'a> Pager<'a> {
             queue!(out, ResetColor)?;
             return Ok(());
         }
-        let marks: Vec<(usize, usize)> = hl.iter().map(|h| (h.0, h.1)).collect();
-        for (span, styles) in row_spans(row, &marks) {
-            // each piece starts from the look of its row
+        let mut marks: Vec<(usize, usize)> = hl.iter().map(|h| (h.0, h.1)).collect();
+        // a line of a code block sits on a panel as wide as the window, with a bar down its left side
+        let panel = (row.kind == Kind::Code).then(|| self.width.saturating_sub(cursor_gutter.unwrap_or_else(|| self.gutter_width()) + 4));
+        let code_bg = Color::AnsiValue(if cursor_gutter.is_some() { 239 } else { 235 });
+        let mut shown = std::borrow::Cow::Borrowed(row);
+        if panel.is_some() {
+            // the panel takes the place of the two spaces code is indented by
+            let cut = |at: usize| at.saturating_sub(2);
+            let inner = Row {
+                text: row.text.chars().skip(2).collect(),
+                line: row.line,
+                kind: Kind::Code,
+                styles: row.styles.iter().map(|&(s, e, style)| (cut(s), cut(e), style)).collect(),
+                links: Vec::new(),
+            };
+            marks = marks.iter().map(|&(s, e)| (cut(s), cut(e))).collect();
+            shown = std::borrow::Cow::Owned(inner);
             queue!(out, SetAttribute(Attribute::Reset), ResetColor)?;
             if cursor_gutter.is_some() {
+                queue!(out, SetBackgroundColor(cursor_bg))?;
+            }
+            queue!(out, Print("  "), SetBackgroundColor(code_bg), SetForegroundColor(Color::DarkCyan), Print("│ "))?;
+        }
+        for (span, styles) in row_spans(&shown, &marks) {
+            // each piece starts from the look of its row
+            queue!(out, SetAttribute(Attribute::Reset), ResetColor)?;
+            if panel.is_some() {
+                queue!(out, SetBackgroundColor(code_bg))?;
+            } else if cursor_gutter.is_some() {
                 queue!(out, SetBackgroundColor(cursor_bg))?;
             }
             match row.kind {
@@ -1121,7 +1145,7 @@ impl<'a> Pager<'a> {
                 Kind::Heading => queue!(out, SetAttribute(Attribute::Bold), SetAttribute(Attribute::Underlined), SetForegroundColor(Color::Yellow))?,
                 Kind::Dim => queue!(out, SetForegroundColor(Color::DarkGrey))?,
                 Kind::Callout => queue!(out, SetForegroundColor(Color::Cyan))?,
-                Kind::Normal => {}
+                Kind::Normal | Kind::Code => {}
             }
             for style in styles {
                 match style {
@@ -1135,6 +1159,10 @@ impl<'a> Pager<'a> {
                 queue!(out, SetBackgroundColor(bg), SetForegroundColor(Color::Black))?;
             }
             queue!(out, Print(span.text))?;
+        }
+        if let Some(width) = panel {
+            let rest = width.saturating_sub(libtdocs::format::display_width(&shown.text));
+            queue!(out, SetAttribute(Attribute::Reset), ResetColor, SetBackgroundColor(code_bg), Print(" ".repeat(rest)))?;
         }
         queue!(out, SetAttribute(Attribute::Reset), ResetColor)?;
         if cursor_gutter.is_some() {

@@ -15,6 +15,8 @@ pub enum Kind {
     Dim,
     /// A line of a callout (`> [!note]`).
     Callout,
+    /// A line of a code block.
+    Code,
 }
 
 /// One screen row of a page.
@@ -253,6 +255,31 @@ fn narrow_table(lines: &[String], first: usize, width: usize, ranges: &[Range], 
     true
 }
 
+/// Which lines of a page belong to a code block: indented lines set as code from end to end, and the
+/// blank lines between them.
+fn code_lines(lines: &[String], styles: &[Range]) -> Vec<bool> {
+    let mut code = vec![false; lines.len()];
+    for r in styles.iter().filter(|r| r.style == Style::Code) {
+        let Some(line) = lines.get(r.line) else { continue };
+        let indent = line.chars().take_while(|&c| c == ' ').count();
+        if indent >= 2 && r.start == indent && r.end == line.trim_end().chars().count() {
+            code[r.line] = true;
+        }
+    }
+    let mut last: Option<usize> = None;
+    for i in 0..lines.len() {
+        if code[i] {
+            if let Some(from) = last {
+                code[from..i].fill(true);
+            }
+            last = Some(i);
+        } else if !lines[i].is_empty() {
+            last = None;
+        }
+    }
+    code
+}
+
 /// Wraps `page` to rows narrower than `width` (at least 20 columns are used). The second value gives,
 /// for each line of the page, the index of its first row.
 ///
@@ -262,6 +289,7 @@ pub fn layout(page: &Page, width: usize) -> (Vec<Row>, Vec<usize>) {
     let mut rows = Vec::new();
     let mut row_of_line = Vec::new();
     let headings: Vec<usize> = page.sections().iter().map(|s| s.line).collect();
+    let code = code_lines(page.lines(), &page.body().extras.styles);
     let mut next = 0;
     for (i, line) in page.lines().iter().enumerate() {
         if i < next {
@@ -280,6 +308,8 @@ pub fn layout(page: &Page, width: usize) -> (Vec<Row>, Vec<usize>) {
             Kind::Heading
         } else if i == 0 {
             Kind::Dim
+        } else if code[i] {
+            Kind::Code
         } else if line.trim_start().starts_with('▌') {
             Kind::Callout
         } else {
@@ -393,6 +423,14 @@ mod tests {
         let piece = String::from("see my notes");
         let link = Link { line: 0, start: 4, end: 12, target: String::from("notes") };
         assert_eq!(row_links("see my notes", &[piece], &[&link]), [vec![(4, 12, String::from("notes"))]]);
+    }
+
+    #[test]
+    fn code_blocks_are_told_from_inline_code() {
+        let lines: Vec<String> = ["text with code", "", "  let a = 1;", "", "      a", "", "after", "  x"].map(String::from).to_vec();
+        let set = |line: usize, start: usize, end: usize| Range { line, start, end, style: Style::Code };
+        let found = code_lines(&lines, &[set(0, 10, 14), set(2, 2, 12), set(4, 6, 7), set(99, 2, 3)]);
+        assert_eq!(found, [false, false, true, true, true, false, false, false]);
     }
 
     #[test]

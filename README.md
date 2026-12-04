@@ -34,7 +34,7 @@ tdocs pack remove notes
 
 ## How pages look
 
-Your own Markdown, HTML and PDF files keep their headings, bold, italic and code. Tables stay in columns at any window width, callouts keep their bar, simple Mermaid flowcharts are drawn as boxes, and local pictures are shown in terminals with 24-bit colour. Two-column PDFs are read one column after the other.
+Your own Markdown, HTML and PDF files keep their headings, bold, italic and code; code blocks sit on a shaded panel. Tables stay in columns at any window width, callouts keep their bar, simple Mermaid flowcharts are drawn as boxes, and local pictures are shown in terminals with 24-bit colour. Two-column PDFs are read one column after the other.
 
 The mouse works in a page: the wheel scrolls, dragging selects lines (`y` or right click copies them), a double click follows a `[[link]]` or searches for the word, and a click on the status bar lists the sections. `:set nomouse` gives the mouse back to the terminal.
 
