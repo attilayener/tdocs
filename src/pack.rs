@@ -167,7 +167,7 @@ pub(crate) fn add_local_as(name: &str, src: &Path, source_override: Option<&str>
         }
         count
     } else {
-        let notes = match crate::md::convert_source(src, name) {
+        let notes = match crate::import::convert_source(src, name) {
             Ok(notes) => notes,
             Err(e) => return Err(e),
         };
@@ -179,10 +179,14 @@ pub(crate) fn add_local_as(name: &str, src: &Path, source_override: Option<&str>
                 fs::create_dir_all(d).map_err(|e| e.to_string())?;
             }
             fs::write(&path, &n.text).map_err(|e| e.to_string())?;
+            for (from, stored) in &n.pictures {
+                fs::create_dir_all(tmp.join("images")).map_err(|e| e.to_string())?;
+                fs::copy(from, tmp.join(stored)).map_err(|e| e.to_string())?;
+            }
         }
         notes.len()
     };
-    crate::index::build_bundle(&tmp).map_err(|e| e.to_string())?;
+    crate::index::build_bundle_and_remove_sources(&tmp).map_err(|e| e.to_string())?;
     let abs = source_override.map(str::to_string).unwrap_or_else(|| {
         let abs = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
         let abs = abs.to_string_lossy().to_string();
@@ -337,7 +341,7 @@ fn install_net(id: &str, info: &PackInfo, quiet: bool) -> Result<(), String> {
         let _ = fs::remove_dir_all(&tmp);
         return Err(e);
     }
-    if let Err(e) = crate::index::build_bundle(&tmp) {
+    if let Err(e) = crate::index::build_bundle_and_remove_sources(&tmp) {
         let _ = fs::remove_dir_all(&tmp);
         return Err(format!("cannot index pack: {e}"));
     }
@@ -425,7 +429,7 @@ fn guess_ext(url: &str, content_type: &str) -> &'static str {
 }
 
 /// Fetches `url` to a temp file under `packs_dir()`, named with the guessed extension so the
-/// usual extension-based dispatch (`md::find_files`/`convert_source`) picks it up unmodified.
+/// usual extension-based dispatch (`import::find_files`/`convert_source`) picks it up unmodified.
 /// The returned guard removes the file when dropped, on success or error alike.
 pub(crate) struct TempDownload(PathBuf);
 

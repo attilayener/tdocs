@@ -5,10 +5,15 @@ edition = "2021"
 description = "Terminal documentation reader: man-page style pages and ranked search for any language or tool, installed as packs"
 license = "MIT"
 
+[workspace]
+members = ["crates/libtdocs"]
+
 [dependencies]
+libtdocs = { path = "crates/libtdocs", version = "0.1.0" }
 crossterm = "0.28"
 dirs = "5"
 pdf-extract = { version = "0.7", optional = true }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif"], optional = true }
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -20,7 +25,8 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 libc = "0.2"
 
 [features]
-default = ["net", "pdf"]
+default = ["net", "pdf", "images"]
+images = ["dep:image"]
 net = ["dep:ureq"]
 pdf = ["dep:pdf-extract"]
 

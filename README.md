@@ -32,6 +32,16 @@ tdocs pack remove notes
 - tdocs copies your notes into a local pack under the data directory. It never changes the source.
 - It skips hidden folders, such as `.obsidian` and `.git`.
 
+## How pages look
+
+Your own Markdown, HTML and PDF files keep their headings, bold, italic and code. Tables stay in columns at any window width, callouts keep their bar, simple Mermaid flowcharts are drawn as boxes, and local pictures are shown in terminals with 24-bit colour. Two-column PDFs are read one column after the other.
+
+The mouse works in a page: the wheel scrolls, dragging selects lines (`y` or right click copies them), a double click follows a `[[link]]` or searches for the word, and a click on the status bar lists the sections. `:set nomouse` gives the mouse back to the terminal.
+
+## Library
+
+The converters, pack format, search and layout are in [`crates/libtdocs`](crates/libtdocs), which has no terminal code.
+
 ## Building the docs from source
 
 The generated packs under `docs/` are not all in git. On Linux, macOS or Windows you need Python 3.8+, git and curl:

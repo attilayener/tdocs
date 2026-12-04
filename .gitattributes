@@ -1,2 +1,5 @@
 docs/** -text
 tools/** text eol=lf
+
+# Golden fixtures are compared byte for byte.
+tests/golden/** -text

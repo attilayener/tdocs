@@ -1,20 +1,20 @@
 //! tdocs: read man-style docs for any language or tool in the terminal. Docs come as packs
 //! (`tdocs pack install c`); `tdocs -k words` searches every installed pack.
 
+mod clipboard;
 mod host;
-mod html;
-mod index;
-mod md;
+mod import;
+mod picture;
 mod pack;
 mod pdf;
 mod pager;
 use pager::Nav;
 mod repl;
-mod searchidx;
 #[cfg(unix)]
 mod pty;
 
 use index::Index;
+use libtdocs::{html, index, markdown, render, searchidx};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::process::ExitCode;
 
@@ -1000,7 +1000,7 @@ fn add(args: &[String]) -> Result<(), String> {
     if pack::is_url(&path) {
         let name = name
             .or_else(|| derive_name_from_url(&path))
-            .map(|n| md::slug(std::path::Path::new(&n)))
+            .map(|n| import::slug(std::path::Path::new(&n)))
             .filter(|n| !n.is_empty())
             .ok_or("cannot derive a name from the url; use --name")?;
         return import_url(&name, &path);
@@ -1014,7 +1014,7 @@ fn add(args: &[String]) -> Result<(), String> {
             let abs = std::fs::canonicalize(src).ok()?;
             abs.file_stem().map(|s| s.to_string_lossy().to_string())
         })
-        .map(|n| md::slug(std::path::Path::new(&n)))
+        .map(|n| import::slug(std::path::Path::new(&n)))
         .filter(|n| !n.is_empty())
         .ok_or("cannot derive a name; use --name")?;
     import_local(&name, src)
@@ -1453,4 +1453,3 @@ fn install_parallel(reg: &pack::Registry, to_install: Vec<(String, u32, Option<u
     }
     Ok(changed)
 }
-

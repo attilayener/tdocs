@@ -3,9 +3,13 @@
 //! scoped down for generic pages (no site-specific capture predicate or class/id skip-lists):
 //! the whole document is scanned, `ALWAYS_SKIP` subtrees and hidden elements are dropped, and
 //! block-level content (headings, paragraphs, lists, tables, blockquotes, pre) is emitted in the
-//! same man-page-page shape `md::convert` produces.
+//! same man-page-page shape `markdown::convert` produces.
 
-use crate::md::{collapse_blanks, decode_entities, ensure_title_heading, HEADING_MARK, IND};
+use crate::format::{collapse_blanks, decode_entities, ensure_title_heading, table, HEADING_MARK, IND};
+use crate::style::{self, strip, wrap, BOLD, CODE, ITALIC};
+
+/// Separates the cells of a row while its table is still open.
+const CELL: &str = "\u{1f}";
 
 const ALWAYS_SKIP: &[&str] = &["script", "style", "head", "title", "nav", "svg", "button", "noscript", "template"];
 const VOID_TAGS: &[&str] =
@@ -18,14 +22,23 @@ enum Token<'a> {
 }
 
 /// Converts one HTML document to tdocs page text. `label` is the 40-padded path + pack-name
-/// header line (same as `md::convert`'s `label`); `title_fallback` titles the page when no
+/// header line (same as `markdown::convert`'s `label`); `title_fallback` titles the page when no
 /// heading is found (or content precedes the first one).
 pub fn convert(html: &str, label: &str, title_fallback: &str) -> Result<String, String> {
-    let out = scan(html);
+    convert_marked(html, label, title_fallback).map(|page| strip(&page).into_owned())
+}
+
+/// [`convert`], keeping the marks of [`crate::style`] for emphasis, code and pictures.
+pub fn convert_marked(html: &str, label: &str, title_fallback: &str) -> Result<String, String> {
+    let html: String = html.chars().filter(|&ch| !style::is_mark(ch)).collect();
+    let html: &str = &html;
+    let mut out = scan(main_of(html));
+    if out.is_empty() {
+        out = scan(html);
+    }
     if out.is_empty() {
         return Err("no extractable text".to_string());
     }
-    let mut out = out;
     ensure_title_heading(&mut out, title_fallback);
     Ok(collapse_blanks(&format!("{label}\n\n{}\n", out.join("\n"))))
 }
@@ -52,6 +65,17 @@ struct Frame {
     text: String,
     cells: Vec<String>,
     depth: usize,
+}
+
+/// The `<main>` element, which holds a page's content without its menus and pop-ups; else everything.
+fn main_of(html: &str) -> &str {
+    let lower = html.to_ascii_lowercase();
+    let opens = |at: &usize| lower[at + 5..].starts_with(|c: char| c == '>' || c.is_ascii_whitespace());
+    let Some(start) = lower.match_indices("<main").map(|m| m.0).find(opens) else { return html };
+    match lower.rfind("</main>").filter(|&end| end > start) {
+        Some(end) => &html[start..end],
+        None => &html[start..],
+    }
 }
 
 fn scan(html: &str) -> Vec<String> {
@@ -93,7 +117,11 @@ fn is_skip(tag: &str, attrs: &[(String, String)]) -> bool {
     if ALWAYS_SKIP.contains(&tag) {
         return true;
     }
-    attrs.iter().any(|(k, v)| (k == "aria-hidden" && v.eq_ignore_ascii_case("true")) || k == "hidden")
+    attrs.iter().any(|(k, v)| {
+        (k == "aria-hidden" && v.eq_ignore_ascii_case("true"))
+            || k == "hidden"
+            || (k == "style" && v.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase().contains("display:none"))
+    })
 }
 
 fn classify(tag: &str) -> Kind {
@@ -122,6 +150,15 @@ fn open(stack: &mut Vec<Frame>, skip_depth: &mut usize, out: &mut Vec<String>, t
         stack.push(Frame { tag, kind: Kind::Skip, text: String::new(), cells: Vec::new(), depth: 0 });
         return;
     }
+    if tag == "img" && !stack.iter().any(|f| matches!(f.kind, Kind::Cell | Kind::Pre | Kind::Heading)) {
+        let value = |name: &str| attrs.iter().find(|(k, _)| k == name).map(|(_, v)| decode_entities(v));
+        if let Some(address) = value("src").filter(|v| !v.is_empty() && !v.starts_with("data:")) {
+            flush_pending(stack, out);
+            blank(out);
+            out.push(crate::markdown::picture(&value("alt").unwrap_or_default(), &address));
+            out.push(String::new());
+        }
+    }
     if tag == "br" {
         if let Some(top) = stack.last_mut() {
             top.text.push(' ');
@@ -141,6 +178,9 @@ fn open(stack: &mut Vec<Frame>, skip_depth: &mut usize, out: &mut Vec<String>, t
         Kind::Quote => stack.iter().filter(|f| f.kind == Kind::Quote).count() + 1,
         _ => 0,
     };
+    if kind == Kind::ListMarker && !stack.iter().any(|f| f.kind == Kind::ListMarker) {
+        blank(out);
+    }
     stack.push(Frame { tag, kind, text: String::new(), cells: Vec::new(), depth });
 }
 
@@ -160,10 +200,7 @@ fn flush_pending(stack: &mut [Frame], out: &mut Vec<String>) {
     top.text.clear();
     match kind {
         Kind::Heading => heading(out, &t),
-        Kind::Li => {
-            out.push(format!("{IND}{}* {t}", "  ".repeat(depth)));
-            out.push(String::new());
-        }
+        Kind::Li => out.push(format!("{IND}{}* {t}", "  ".repeat(depth))),
         Kind::Quote => {
             out.push(format!("{IND}> {t}"));
             out.push(String::new());
@@ -205,7 +242,6 @@ fn close_frame(frame: Frame, stack: &mut [Frame], skip_depth: &mut usize, out: &
             let t = normalize_ws(&frame.text);
             if !t.is_empty() {
                 out.push(format!("{IND}{}* {t}", "  ".repeat(frame.depth)));
-                out.push(String::new());
             }
         }
         Kind::Quote => {
@@ -231,17 +267,44 @@ fn close_frame(frame: Frame, stack: &mut [Frame], skip_depth: &mut usize, out: &
             }
         }
         Kind::Row => {
-            let row: Vec<String> = frame.cells.into_iter().filter(|c| !c.is_empty()).collect();
-            if !row.is_empty() {
-                out.push(format!("{IND}  {}", row.join(" | ")));
-                out.push(String::new());
+            if frame.cells.iter().all(String::is_empty) {
+                return;
+            }
+            // rows wait in their table until it closes, so that the columns can be measured
+            match stack.iter_mut().rev().find(|f| f.kind == Kind::Table) {
+                Some(parent) => parent.cells.push(frame.cells.join(CELL)),
+                None => out.extend(table(&[frame.cells])),
             }
         }
-        Kind::Table | Kind::ListMarker => {}
+        Kind::Table => {
+            let rows: Vec<Vec<String>> = frame.cells.iter().map(|row| row.split(CELL).map(String::from).collect()).collect();
+            if !rows.is_empty() {
+                blank(out);
+                out.extend(table(&rows));
+                blank(out);
+            }
+        }
+        // the outermost list ends: set it apart from what follows
+        Kind::ListMarker => {
+            if !stack.iter().any(|f| f.kind == Kind::ListMarker) {
+                blank(out);
+            }
+        }
         Kind::Transparent => {
+            let marks = match frame.tag.as_str() {
+                "b" | "strong" => Some(BOLD),
+                "i" | "em" => Some(ITALIC),
+                "code" => Some(CODE),
+                _ => None,
+            };
+            // preformatted text is marked line by line when it is written out
+            let marks = marks.filter(|_| !stack.iter().any(|f| f.kind == Kind::Pre));
             if let Some(parent) = stack.last_mut() {
                 if !matches!(parent.kind, Kind::Row | Kind::Table | Kind::ListMarker | Kind::Skip) {
-                    parent.text.push_str(&frame.text);
+                    match marks {
+                        Some(marks) => parent.text.push_str(&wrap(&frame.text, marks)),
+                        None => parent.text.push_str(&frame.text),
+                    }
                 }
             }
         }
@@ -260,7 +323,7 @@ fn blank(out: &mut Vec<String>) {
 
 fn heading(out: &mut Vec<String>, text: &str) {
     blank(out);
-    out.push(format!("{IND}{HEADING_MARK}{text}"));
+    out.push(format!("{IND}{HEADING_MARK}{}", strip(text)));
     out.push(String::new());
 }
 
@@ -278,7 +341,7 @@ fn emit_pre(out: &mut Vec<String>, raw: &str) {
     }
     blank(out);
     for line in decoded.trim_end_matches('\n').split('\n') {
-        out.push(if line.is_empty() { String::new() } else { format!("{IND}  {line}") });
+        out.push(if line.is_empty() { String::new() } else { format!("{IND}  {}", wrap(line, CODE)) });
     }
     blank(out);
 }
@@ -440,9 +503,22 @@ mod tests {
     }
 
     #[test]
+    fn only_the_content_of_main_is_kept() {
+        let t = page(r#"<div><h2>Keyboard shortcuts</h2></div><mainframe></mainframe><main class="x"><h1>Real</h1><p>text</p><p style="display: none">gone</p></main><footer>foot</footer>"#);
+        assert!(t.contains("Real") && t.contains("text"), "{t}");
+        assert!(!t.contains("Keyboard") && !t.contains("foot") && !t.contains("gone"), "{t}");
+    }
+
+    #[test]
     fn table_row_join() {
-        let t = page("<table><tr><td>a</td><td>b</td></tr></table>");
-        assert!(t.contains("a | b"));
+        let t = page("<table><tr><th>Name</th><th>Size</th></tr><tr><td>large</td><td></td></tr></table>");
+        assert!(t.contains("Name  │ Size
+"), "{t}");
+        assert!(t.contains("──────┼─────
+"), "{t}");
+        // an empty cell keeps its column
+        assert!(t.contains("large │
+"), "{t}");
     }
 
     #[test]

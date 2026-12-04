@@ -1,0 +1,6 @@
+Tables
+
+  Name │ Value
+  ─────┼──────
+  a    │ 1
+

@@ -1,71 +1,19 @@
-//! Markdown to tdocs page text, and `tdocs add`: turns a .md/.html/.pdf file (or a folder of them)
-//! into a local pack. HTML/PDF conversion itself lives in `html.rs`/`pdf.rs`; this module owns
-//! file collection, per-extension dispatch, and the markdown converter.
-//!
-//! Output follows the page format of `index.rs`: a header line, then 7-space-indented text. Headings
-//! carry an invisible `\u{2}` marker so any case/wording is recognised as a section.
+//! Markdown to page text.
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use crate::format::{collapse_blanks, decode_entity, ensure_title_heading, table, HEADING_MARK, IND};
+use crate::style::{self, strip, wrap, BOLD, CODE, ITALIC, PICTURE};
 
-pub const HEADING_MARK: char = '\u{2}';
-pub(crate) const IND: &str = "       ";
-
-/// One converted note.
-pub struct Note {
-    pub slug: String,
-    pub text: String,
-}
-
-/// Collects the `.md`/`.html`/`.pdf` files under `src` (a file or a folder), skipping hidden and
-/// dependency dirs.
-pub fn find_files(src: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    if src.is_file() {
-        out.push(src.to_path_buf());
-        return out;
-    }
-    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-        let Ok(rd) = fs::read_dir(dir) else { return };
-        let mut entries: Vec<_> = rd.flatten().collect();
-        entries.sort_by_key(|e| e.file_name());
-        for e in entries {
-            let name = e.file_name().to_string_lossy().to_string();
-            let path = e.path();
-            if path.is_dir() {
-                if !name.starts_with('.') && name != "node_modules" && name != "target" {
-                    walk(&path, out);
-                }
-            } else if !name.starts_with('.') && matches!(ext(&path).as_str(), "md" | "markdown" | "html" | "htm" | "pdf") {
-                out.push(path);
-            }
-        }
-    }
-    walk(src, &mut out);
-    out
-}
-
-fn ext(p: &Path) -> String {
-    p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
-}
-
-/// Page slug of a file: its path relative to `root`, lowercased, any run of other characters turned into `-`.
-pub fn slug(rel: &Path) -> String {
-    let s = rel.with_extension("").to_string_lossy().to_lowercase();
-    let mut out = String::new();
-    for c in s.chars() {
-        if c.is_alphanumeric() && c.is_ascii() || c == '_' {
-            out.push(c);
-        } else if !out.ends_with('-') {
-            out.push('-');
-        }
-    }
-    out.trim_matches('-').to_string()
-}
 
 /// Converts one markdown source. `label` goes in the header line; `stem` titles notes without a heading.
 pub fn convert(src: &str, label: &str, stem: &str) -> String {
-    let (fm_title, body) = front_matter(src);
+    strip(&convert_marked(src, label, stem)).into_owned()
+}
+
+/// [`convert`], keeping the marks of [`crate::style`] for emphasis, code and pictures. Give this to
+/// [`crate::index::build_bundle`], which stores them beside the text.
+pub fn convert_marked(src: &str, label: &str, stem: &str) -> String {
+    let src: String = src.chars().filter(|&c| !style::is_mark(c)).collect();
+    let (fm_title, body) = front_matter(&src);
     let mut out: Vec<String> = Vec::new();
     let mut para: Vec<String> = Vec::new();
     let mut in_code = false;
@@ -80,21 +28,46 @@ pub fn convert(src: &str, label: &str, stem: &str) -> String {
     }
     fn heading(out: &mut Vec<String>, text: &str) {
         blank(out);
-        out.push(format!("{IND}{HEADING_MARK}{text}"));
+        out.push(format!("{IND}{HEADING_MARK}{}", strip(text)));
         out.push(String::new());
     }
     fn flush(out: &mut Vec<String>, para: &mut Vec<String>) {
         if !para.is_empty() {
-            out.push(format!("{IND}{}", inline(&para.join(" "))));
+            out.push(format!("{IND}{}", inline_marked(&para.join(" "))));
             out.push(String::new());
             para.clear();
         }
     }
 
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut diagram: Option<Vec<String>> = None;
+    let mut callout = false;
+
     let lines: Vec<&str> = body.lines().collect();
     for raw in lines.iter() {
         let line = raw.trim_end().replace('\t', "    ");
         let t = line.trim();
+        if !t.starts_with('|') {
+            draw_table(&mut out, &mut rows);
+        }
+        if !t.starts_with('>') {
+            callout = false;
+        }
+        if let Some(source) = diagram.as_mut() {
+            if t.starts_with("```") || t.starts_with("~~~") {
+                draw_diagram(&mut out, source);
+                diagram = None;
+            } else {
+                source.push(line.clone());
+            }
+            continue;
+        }
+        if !in_code && (t.starts_with("```mermaid") || t.starts_with("~~~mermaid")) {
+            flush(&mut out, &mut para);
+            blank(&mut out);
+            diagram = Some(Vec::new());
+            continue;
+        }
         if in_comment {
             if t.contains("-->") {
                 in_comment = false;
@@ -117,7 +90,7 @@ pub fn convert(src: &str, label: &str, stem: &str) -> String {
             continue;
         }
         if in_code {
-            out.push(if t.is_empty() { String::new() } else { format!("{IND}  {line}") });
+            out.push(if t.is_empty() { String::new() } else { format!("{IND}  {}", wrap(&line, CODE)) });
             continue;
         }
         if t.is_empty() {
@@ -163,28 +136,56 @@ pub fn convert(src: &str, label: &str, stem: &str) -> String {
                 .unwrap_or_else(|| rest.to_string());
             let pad = "  ".repeat(depth);
             if marker == "*" {
-                out.push(format!("{IND}{pad}* {}", inline(&task)));
+                out.push(format!("{IND}{pad}* {}", inline_marked(&task)));
             } else {
-                out.push(format!("{IND} {pad}{marker} {}", inline(&task)));
+                out.push(format!("{IND} {pad}{marker} {}", inline_marked(&task)));
             }
             continue;
         }
         if t.starts_with('|') {
             flush(&mut out, &mut para);
-            let cells: Vec<String> = t.trim_matches('|').split('|').map(|c| inline(c.trim())).collect();
+            let cells: Vec<String> = t.trim_matches('|').split('|').map(|c| inline_marked(c.trim())).collect();
             let rule = cells.iter().all(|c| c.is_empty() || c.chars().all(|ch| ch == '-' || ch == ':' || ch == ' '));
             if !rule {
-                let row: Vec<&str> = cells.iter().map(String::as_str).filter(|c| !c.is_empty()).collect();
-                out.push(format!("{IND}  {}", row.join("  |  ")));
+                rows.push(cells);
             }
             continue;
         }
         if t.starts_with('>') {
             flush(&mut out, &mut para);
-            let q = inline(t.trim_start_matches(|c| c == '>' || c == ' '));
-            if !q.is_empty() {
-                out.push(format!("{IND}> {q}"));
+            let quoted = t.trim_start_matches(|c| c == '>' || c == ' ');
+            if let Some((kind, title)) = callout_head(quoted) {
+                callout = true;
+                let title = inline(title);
+                let colon = if title.is_empty() { "" } else { ": " };
+                out.push(format!("{IND}  ▌ {}{colon}{title}", wrap(&kind.to_uppercase(), BOLD)));
+                continue;
             }
+            // what follows the markers, with its indentation, which gives the depth of a list item
+            let mut inside = t;
+            while let Some(rest) = inside.strip_prefix('>') {
+                inside = rest.strip_prefix(' ').unwrap_or(rest);
+            }
+            let q = match list_item(inside) {
+                Some((depth, marker, item)) => format!("{}{marker} {}", "  ".repeat(depth), inline_marked(item)),
+                None => inline_marked(quoted),
+            };
+            if !q.is_empty() {
+                if callout {
+                    out.push(format!("{IND}  ▌ {q}"));
+                } else {
+                    out.push(format!("{IND}> {q}"));
+                }
+            } else if callout {
+                out.push(format!("{IND}  ▌"));
+            }
+            continue;
+        }
+        if let Some((alt, address)) = picture_line(t) {
+            flush(&mut out, &mut para);
+            blank(&mut out);
+            out.push(picture(&alt, &address));
+            out.push(String::new());
             continue;
         }
         // lines that are only a html tag or a continuation of a list item
@@ -199,6 +200,10 @@ pub fn convert(src: &str, label: &str, stem: &str) -> String {
         }
         para.push(t.to_string());
     }
+    if let Some(source) = diagram {
+        draw_diagram(&mut out, &source);
+    }
+    draw_table(&mut out, &mut rows);
     flush(&mut out, &mut para);
     while out.last().map_or(false, |l| l.is_empty()) {
         out.pop();
@@ -208,86 +213,51 @@ pub fn convert(src: &str, label: &str, stem: &str) -> String {
     collapse_blanks(&format!("{label}\n\n{}\n", out.join("\n")))
 }
 
-/// Inserts a `{title}` heading at the top of `out` when it has none, or when content precedes
-/// its first heading (so every note's first line is a heading, no matter what the source has).
-pub(crate) fn ensure_title_heading(out: &mut Vec<String>, title: &str) {
-    let has_heading = out.iter().any(|l| l.contains(HEADING_MARK));
-    let starts_with_heading = out.first().map_or(false, |l| l.contains(HEADING_MARK));
-    if !has_heading || !starts_with_heading {
-        let mut with = vec![format!("{IND}{HEADING_MARK}{title}"), String::new()];
-        with.append(out);
-        *out = with;
+/// The page line standing for a picture.
+pub(crate) fn picture(alt: &str, address: &str) -> String {
+    let alt = alt.trim();
+    let name = if alt.is_empty() { address.rsplit(['/', '\\']).next().unwrap_or(address) } else { alt };
+    format!("{IND}  {}{address}{}[image: {name}]", PICTURE.0, PICTURE.1)
+}
+
+/// `(alt text, address)` of a line holding only a picture: `![alt](address)` or `![[address|alt]]`.
+fn picture_line(t: &str) -> Option<(String, String)> {
+    if let Some(inner) = t.strip_prefix("![[").and_then(|r| r.strip_suffix("]]")) {
+        let (address, alt) = inner.split_once('|').unwrap_or((inner, ""));
+        return (!inner.contains("]]")).then(|| (alt.to_string(), address.trim().to_string()));
+    }
+    let inner = t.strip_prefix("![")?.strip_suffix(')')?;
+    let (alt, target) = inner.split_once("](")?;
+    let target = target.trim();
+    let address = match target.strip_prefix('<') {
+        Some(rest) => rest.split_once('>')?.0,
+        None => target.split(" \"").next()?,
+    };
+    (!alt.contains(']') && !target.contains("![") && !address.is_empty()).then(|| (alt.to_string(), address.to_string()))
+}
+
+fn draw_table(out: &mut Vec<String>, rows: &mut Vec<Vec<String>>) {
+    if !rows.is_empty() {
+        out.extend(table(rows));
+        out.push(String::new());
+        rows.clear();
     }
 }
 
-/// Collapses runs of 3+ newlines down to 2 (a single blank line between blocks).
-pub(crate) fn collapse_blanks(text: &str) -> String {
-    let mut text = text.to_string();
-    while text.contains("\n\n\n") {
-        text = text.replace("\n\n\n", "\n\n");
+/// A Mermaid block: drawn when it is a simple flowchart, else shown as its source.
+fn draw_diagram(out: &mut Vec<String>, source: &[String]) {
+    let lines = crate::diagram::flowchart(&source.join("\n")).unwrap_or_else(|| source.to_vec());
+    for line in lines {
+        out.push(if line.trim().is_empty() { String::new() } else { format!("{IND}  {line}") });
     }
-    text
+    out.push(String::new());
 }
 
-/// Decodes one HTML entity (named or numeric, e.g. `&amp;`, `&#39;`, `&#x27;`) starting at `s[0]
-/// == '&'`; returns the decoded char and how many source chars it consumed, or `None`.
-fn decode_entity(s: &[char]) -> Option<(char, usize)> {
-    if s.first() != Some(&'&') {
-        return None;
-    }
-    let rest: String = s.iter().take(12).collect();
-    // The XML-safe five plus the common HTML5 prose entities real-world pages actually use
-    // (smart quotes, dashes, ellipsis); the full 2000+-entry HTML5 table is out of scope here.
-    let named = [
-        ("&lt;", '<'),
-        ("&gt;", '>'),
-        ("&amp;", '&'),
-        ("&nbsp;", ' '),
-        ("&quot;", '"'),
-        ("&apos;", '\''),
-        ("&rsquo;", '\u{2019}'),
-        ("&lsquo;", '\u{2018}'),
-        ("&rdquo;", '\u{201d}'),
-        ("&ldquo;", '\u{201c}'),
-        ("&mdash;", '\u{2014}'),
-        ("&ndash;", '\u{2013}'),
-        ("&hellip;", '\u{2026}'),
-        ("&trade;", '\u{2122}'),
-        ("&copy;", '\u{a9}'),
-        ("&reg;", '\u{ae}'),
-        ("&deg;", '\u{b0}'),
-    ];
-    if let Some((e, r)) = named.iter().find(|(e, _)| rest.starts_with(e)) {
-        return Some((*r, e.chars().count()));
-    }
-    let body = rest.strip_prefix("&#")?;
-    let (hex, digits) = if let Some(d) = body.strip_prefix(['x', 'X']) { (true, d) } else { (false, body) };
-    let end = digits.find(|c: char| if hex { !c.is_ascii_hexdigit() } else { !c.is_ascii_digit() }).unwrap_or(digits.len());
-    if end == 0 || digits.as_bytes().get(end) != Some(&b';') {
-        return None;
-    }
-    let num = u32::from_str_radix(&digits[..end], if hex { 16 } else { 10 }).ok()?;
-    let ch = char::from_u32(num)?;
-    Some((ch, 2 + usize::from(hex) + end + 1))
-}
-
-/// Decodes every HTML entity in `s`.
-pub(crate) fn decode_entities(s: &str) -> String {
-    let c: Vec<char> = s.chars().collect();
-    let mut out = String::new();
-    let mut i = 0;
-    while i < c.len() {
-        if c[i] == '&' {
-            if let Some((ch, n)) = decode_entity(&c[i..]) {
-                out.push(ch);
-                i += n;
-                continue;
-            }
-        }
-        out.push(c[i]);
-        i += 1;
-    }
-    out
+/// `[!kind] title` at the start of a quote, as Obsidian and GitHub write callouts.
+fn callout_head(quoted: &str) -> Option<(&str, &str)> {
+    let (kind, rest) = quoted.strip_prefix("[!")?.split_once(']')?;
+    let plain = !kind.is_empty() && kind.chars().all(|c| c.is_ascii_alphabetic());
+    plain.then(|| (kind, rest.trim_start_matches(|c| c == '+' || c == '-').trim()))
 }
 
 /// `(depth, marker, text)` of a list item line: `-`/`*`/`+` become `*`, `1.`/`1)` stay numbered.
@@ -336,15 +306,91 @@ fn front_matter(src: &str) -> (Option<String>, String) {
 
 /// Inline markdown to plain text: links keep their label, emphasis markers and html tags go, code keeps its text.
 pub fn inline(s: &str) -> String {
+    strip(&inline_marked(s)).into_owned()
+}
+
+fn inline_marked(s: &str) -> String {
+    let s = emphasise(&s.chars().collect::<Vec<_>>(), 0);
+    let segments: Vec<&str> = s.split('`').collect();
     let mut out = String::new();
-    for (i, seg) in s.split('`').enumerate() {
-        if i % 2 == 1 {
-            out.push_str(seg); // code span, verbatim
-        } else {
+    for (i, seg) in segments.iter().enumerate() {
+        if i % 2 == 0 {
             out.push_str(&inline_plain(seg));
+        } else if i + 1 < segments.len() {
+            out.push_str(&wrap(seg, CODE)); // code span, verbatim
+        } else {
+            out.push_str(seg); // a backtick that was never closed
         }
     }
     out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Replaces pairs of `*`, `**`, `_` and `__` with style marks; anything unpaired is left as written.
+fn emphasise(c: &[char], depth: u8) -> String {
+    let run_at = |i: usize| c[i..].iter().take_while(|&&x| x == c[i]).count();
+    let word = |i: Option<usize>| i.and_then(|i| c.get(i)).map_or(false, |x| x.is_alphanumeric());
+    let mut out = String::new();
+    // delimiter kinds already searched for in vain, so that long unpaired input stays quick
+    let mut missing: Vec<(char, usize)> = Vec::new();
+    let mut code = false;
+    let mut i = 0;
+    while i < c.len() {
+        let ch = c[i];
+        if ch == '`' {
+            code = !code;
+        }
+        if ch == '\\' && i + 1 < c.len() && !code {
+            out.extend([ch, c[i + 1]]);
+            i += 2;
+            continue;
+        }
+        if code || !matches!(ch, '*' | '_') {
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        let run = run_at(i);
+        let opens = run <= 3 && c.get(i + run).map_or(false, |x| !x.is_whitespace()) && (ch == '*' || !word(i.checked_sub(1)));
+        let mut close = None;
+        if opens && depth < 4 && !missing.contains(&(ch, run)) {
+            let (mut j, mut inside) = (i + run, false);
+            while j < c.len() {
+                if c[j] == '`' {
+                    inside = !inside;
+                } else if !inside && c[j] == ch {
+                    let found = run_at(j);
+                    if found == run && j > i + run && !c[j - 1].is_whitespace() && (ch == '*' || !word(Some(j + run))) {
+                        close = Some(j);
+                        break;
+                    }
+                    j += found;
+                    continue;
+                }
+                j += 1;
+            }
+            if close.is_none() {
+                missing.push((ch, run));
+            }
+        }
+        match close {
+            Some(j) => {
+                let mut inner = emphasise(&c[i + run..j], depth + 1);
+                if run != 2 {
+                    inner = wrap(&inner, ITALIC);
+                }
+                if run >= 2 {
+                    inner = wrap(&inner, BOLD);
+                }
+                out.push_str(&inner);
+                i = j + run;
+            }
+            None => {
+                out.extend(std::iter::repeat(ch).take(run));
+                i += run;
+            }
+        }
+    }
+    out
 }
 
 fn inline_plain(s: &str) -> String {
@@ -470,56 +516,15 @@ fn link_at(c: &[char], i: usize) -> Option<(String, usize)> {
     Some((label, end + 1))
 }
 
-/// Converts `src` (file or folder, possibly a mix of `.md`/`.html`/`.pdf`) into notes. Single
-/// file: one note slugged `""`; folder: one per file. A file that fails to convert (e.g. a
-/// scanned/image-only PDF) is skipped with its reason noted, rather than aborting the whole
-/// import; only an all-files-failed folder is a hard error.
-pub fn convert_source(src: &Path, name: &str) -> Result<Vec<Note>, String> {
-    let files = find_files(src);
-    let single = src.is_file();
-    let mut notes: Vec<Note> = Vec::new();
-    let mut errors: Vec<String> = Vec::new();
-    for f in files {
-        let rel = if single { PathBuf::from(f.file_name().unwrap_or_default()) } else { f.strip_prefix(src).unwrap_or(&f).to_path_buf() };
-        let stem = f.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        let label = format!("{:<40}{name}", rel.to_string_lossy().replace('\\', "/"));
-        let result = match ext(&f).as_str() {
-            "html" | "htm" => fs::read(&f)
-                .map_err(|e| e.to_string())
-                .and_then(|bytes| crate::html::convert(&String::from_utf8_lossy(&bytes), &label, &stem)),
-            "pdf" => crate::pdf::convert(&f, &label, &stem),
-            _ => fs::read(&f).map(|bytes| convert(&String::from_utf8_lossy(&bytes), &label, &stem)).map_err(|e| e.to_string()),
-        };
-        let text = match result {
-            Ok(text) => text,
-            Err(e) => {
-                errors.push(format!("{}: {e}", rel.display()));
-                continue;
-            }
-        };
-        let mut slug = if single { String::new() } else { slug(&rel) };
-        if !single {
-            if slug.is_empty() {
-                slug = "note".into();
-            }
-            let base = slug.clone();
-            let mut n = 2;
-            while notes.iter().any(|x| x.slug == slug) {
-                slug = format!("{base}-{n}");
-                n += 1;
-            }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_keep_their_shape_inside_callouts_and_quotes() {
+        let page = convert("> [!note] t\n> text\n>\n> - one\n>   - deeper\n> 2. two\n\nx\n\n> - quoted\n", "label", "stem");
+        for line in ["▌ text\n", "▌\n", "▌ * one\n", "▌   * deeper\n", "▌ 2. two\n", "> * quoted"] {
+            assert!(page.contains(line), "{line:?} missing in\n{page}");
         }
-        notes.push(Note { slug, text });
     }
-    if notes.is_empty() {
-        return Err(if errors.is_empty() {
-            format!("no .md/.html/.pdf files in {}", src.display())
-        } else {
-            errors.join("\n")
-        });
-    }
-    for e in &errors {
-        eprintln!("tdocs: skipped {e}");
-    }
-    Ok(notes)
 }
