@@ -67,15 +67,83 @@ struct Frame {
     depth: usize,
 }
 
-/// The `<main>` element, which holds a page's content without its menus and pop-ups; else everything.
+/// The element holding a page's content without its menus and pop-ups: `<main>`, an element with
+/// `role="main"`, or a lone `<article>`; else everything.
 fn main_of(html: &str) -> &str {
     let lower = html.to_ascii_lowercase();
-    let opens = |at: &usize| lower[at + 5..].starts_with(|c: char| c == '>' || c.is_ascii_whitespace());
-    let Some(start) = lower.match_indices("<main").map(|m| m.0).find(opens) else { return html };
-    match lower.rfind("</main>").filter(|&end| end > start) {
-        Some(end) => &html[start..end],
-        None => &html[start..],
+    let opens = |at: usize, name: &str| lower[at + name.len() + 1..].starts_with(|c: char| c == '>' || c.is_ascii_whitespace());
+
+    if let Some(start) = lower.match_indices("<main").map(|m| m.0).find(|&at| opens(at, "main")) {
+        return element_at(html, &lower, start, "main");
     }
+    for (at, _) in lower.match_indices('<') {
+        if let Some((name, attrs, _)) = tag_parts(&lower, at) {
+            if name != "main" && role_is_main(&attrs) {
+                return element_at(html, &lower, at, &name);
+            }
+        }
+    }
+    let articles: Vec<usize> = lower.match_indices("<article").map(|m| m.0).filter(|&at| opens(at, "article")).collect();
+    if let [start] = articles[..] {
+        return element_at(html, &lower, start, "article");
+    }
+    html
+}
+
+fn element_at<'a>(html: &'a str, lower: &str, start: usize, name: &str) -> &'a str {
+    let close = format!("</{name}>");
+    let end = lower.rfind(&close).filter(|&end| end > start).unwrap_or(html.len());
+    &html[start..end]
+}
+
+/// The tag name, its attributes and the index after the opening tag at `at`.
+fn tag_parts(lower: &str, at: usize) -> Option<(String, String, usize)> {
+    let end = lower.get(at + 1..)?.find('>')? + at + 1;
+    let inner = &lower[at + 1..end];
+    if inner.starts_with('/') || inner.starts_with('!') {
+        return None;
+    }
+    let name_end = inner.find(|c: char| c.is_ascii_whitespace() || c == '/').unwrap_or(inner.len());
+    let name = &inner[..name_end];
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some((name.to_string(), inner[name_end..].to_string(), end + 1))
+}
+
+fn role_is_main(attrs: &str) -> bool {
+    let c: Vec<char> = attrs.chars().collect();
+    for i in 0..c.len() {
+        if !c[i..].starts_with(&['r', 'o', 'l', 'e']) {
+            continue;
+        }
+        if i > 0 && !c[i - 1].is_ascii_whitespace() {
+            continue;
+        }
+        let mut at = i + 4;
+        while c.get(at).is_some_and(|ch| ch.is_ascii_whitespace()) {
+            at += 1;
+        }
+        if c.get(at) != Some(&'=') {
+            continue;
+        }
+        at += 1;
+        while c.get(at).is_some_and(|ch| ch.is_ascii_whitespace()) {
+            at += 1;
+        }
+        let quote = c.get(at).copied().filter(|ch| *ch == '"' || *ch == '\'');
+        if quote.is_some() {
+            at += 1;
+        }
+        let value: String = c[at..]
+            .iter()
+            .take_while(|&&ch| quote.is_some_and(|q| ch != q) || (quote.is_none() && !ch.is_ascii_whitespace() && ch != '>'))
+            .collect();
+        if value.eq_ignore_ascii_case("main") {
+            return true;
+        }
+    }
+    false
 }
 
 fn scan(html: &str) -> Vec<String> {
@@ -507,6 +575,21 @@ mod tests {
         let t = page(r#"<div><h2>Keyboard shortcuts</h2></div><mainframe></mainframe><main class="x"><h1>Real</h1><p>text</p><p style="display: none">gone</p></main><footer>foot</footer>"#);
         assert!(t.contains("Real") && t.contains("text"), "{t}");
         assert!(!t.contains("Keyboard") && !t.contains("foot") && !t.contains("gone"), "{t}");
+    }
+
+    #[test]
+    fn role_main_and_a_lone_article_are_used_as_the_content() {
+        let t = page(r#"<nav>menu</nav><div role='main'><h1>Real</h1><p>text</p></div><footer>foot</footer>"#);
+        assert!(t.contains("Real") && t.contains("text"), "{t}");
+        assert!(!t.contains("menu") && !t.contains("foot"), "{t}");
+
+        let t = page(r#"<header>menu</header><article class="post"><h2>Story</h2><p>body</p></article><footer>foot</footer>"#);
+        assert!(t.contains("Story") && t.contains("body"), "{t}");
+        assert!(!t.contains("menu") && !t.contains("foot"), "{t}");
+
+        // several articles are not one page's content: keep everything
+        let t = page(r#"<article>one</article><article>two</article>"#);
+        assert!(t.contains("one") && t.contains("two"), "{t}");
     }
 
     #[test]
