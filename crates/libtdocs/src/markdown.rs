@@ -342,7 +342,13 @@ fn draw_table(out: &mut Vec<String>, rows: &mut Vec<Vec<String>>) {
 
 /// A Mermaid block: drawn when it is a simple flowchart, else shown as its source.
 fn draw_diagram(out: &mut Vec<String>, source: &[String]) {
-    let lines = crate::diagram::flowchart(&source.join("\n")).unwrap_or_else(|| source.to_vec());
+    let joined = source.join("\n");
+    let lines = if joined.trim_start().starts_with("sequenceDiagram") {
+        crate::diagram::sequence(&joined)
+    } else {
+        crate::diagram::flowchart(&joined)
+    }
+    .unwrap_or_else(|| source.to_vec());
     for line in lines {
         out.push(if line.trim().is_empty() { String::new() } else { format!("{IND}  {line}") });
     }
