@@ -27,10 +27,11 @@ pub(super) fn draw(source: &str) -> Option<Vec<String>> {
                 Some((id, label)) => (id.trim(), label.trim()),
                 None => (rest.trim(), rest.trim()),
             };
-            if id.is_empty() || label.is_empty() {
+            if !is_name(id) || label.is_empty() {
                 return None;
             }
-            add(&mut ids, &mut labels, id, label);
+            let at = add(&mut ids, &mut labels, id);
+            labels[at] = label.to_string();
             continue;
         }
         let (from, rest, dashed) = if let Some(rest) = line.split_once("-->>") {
@@ -42,11 +43,12 @@ pub(super) fn draw(source: &str) -> Option<Vec<String>> {
         };
         let (to, text) = rest.split_once(':').unwrap_or((rest, ""));
         let (from, to, text) = (from.trim(), to.trim(), text.trim());
-        if from.is_empty() || to.is_empty() || text.is_empty() {
+        // activation marks and other arrows would end up inside a name
+        if !is_name(from) || !is_name(to) || text.is_empty() {
             return None;
         }
-        let a = add(&mut ids, &mut labels, from, from);
-        let b = add(&mut ids, &mut labels, to, to);
+        let a = add(&mut ids, &mut labels, from);
+        let b = add(&mut ids, &mut labels, to);
         messages.push(Message { from: a, to: b, text: text.to_string(), dashed });
     }
     if messages.is_empty() {
@@ -107,6 +109,19 @@ pub(super) fn draw(source: &str) -> Option<Vec<String>> {
     Some(rows)
 }
 
+fn is_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == ' ')
+}
+
+/// The column of `id`, added with its name as label if it is new.
+fn add(ids: &mut Vec<String>, labels: &mut Vec<String>, id: &str) -> usize {
+    ids.iter().position(|known| known == id).unwrap_or_else(|| {
+        ids.push(id.to_string());
+        labels.push(id.to_string());
+        ids.len() - 1
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,9 +130,16 @@ mod tests {
     fn draws_participants_and_messages() {
         let drawn = draw("sequenceDiagram\n Alice->>Bob: Hello\n Bob-->>Alice: Done").unwrap();
         assert_eq!(drawn[1], "│ Alice │        │ Bob   │");
-        assert!(drawn.iter().any(|l| l.contains("Hello") && l.contains("►")), "{drawn:?}");
-        assert!(drawn.iter().any(|l| l.contains("Done")), "{drawn:?}");
+        // each message is a row of text with its arrow below
+        assert!(drawn[3].contains("Hello") && drawn[4].contains('►'), "{drawn:?}");
+        assert!(drawn[5].contains("Done"), "{drawn:?}");
         assert!(drawn.iter().any(|l| l.contains("◄") && l.contains("┄")), "{drawn:?}");
+    }
+
+    #[test]
+    fn aliases_are_kept_when_messages_use_the_ids() {
+        let drawn = draw("sequenceDiagram\n participant A as Alice\n participant B as Bob\n A->>B: hi").unwrap();
+        assert!(drawn[1].contains("Alice") && drawn[1].contains("Bob"), "{drawn:?}");
     }
 
     #[test]
@@ -127,22 +149,10 @@ mod tests {
             "graph LR\n A-->B",
             "sequenceDiagram",
             "sequenceDiagram\n Alice->Bob: hi",
+            "sequenceDiagram\n Alice->>+Bob: hello there",
+            "sequenceDiagram\n Bob-->>-Alice: done",
         ] {
             assert_eq!(draw(source), None, "{source:?}");
-        }
-    }
-}
-
-fn add(ids: &mut Vec<String>, labels: &mut Vec<String>, id: &str, label: &str) -> usize {
-    match ids.iter().position(|known| known == id) {
-        Some(at) => {
-            labels[at] = label.to_string();
-            at
-        }
-        None => {
-            ids.push(id.to_string());
-            labels.push(label.to_string());
-            ids.len() - 1
         }
     }
 }
