@@ -15,6 +15,7 @@ const ALWAYS_SKIP: &[&str] = &["script", "style", "head", "title", "nav", "svg",
 const VOID_TAGS: &[&str] =
     &["br", "img", "hr", "input", "meta", "link", "area", "base", "col", "embed", "source", "track", "wbr"];
 
+#[derive(Clone)]
 enum Token<'a> {
     Open(String, Vec<(String, String)>),
     Close(String),
@@ -32,9 +33,10 @@ pub fn convert(html: &str, label: &str, title_fallback: &str) -> Result<String, 
 pub fn convert_marked(html: &str, label: &str, title_fallback: &str) -> Result<String, String> {
     let html: String = html.chars().filter(|&ch| !style::is_mark(ch)).collect();
     let html: &str = &html;
-    let mut out = scan(main_of(html));
+    let tokens = tokenize(html);
+    let mut out = content(&tokens).map_or_else(Vec::new, |part| scan(part.to_vec()));
     if out.is_empty() {
-        out = scan(html);
+        out = scan(tokens);
     }
     if out.is_empty() {
         return Err("no extractable text".to_string());
@@ -68,89 +70,53 @@ struct Frame {
 }
 
 /// The element holding a page's content without its menus and pop-ups: `<main>`, an element with
-/// `role="main"`, or a lone `<article>`; else everything.
-fn main_of(html: &str) -> &str {
-    let lower = html.to_ascii_lowercase();
-    let opens = |at: usize, name: &str| lower[at + name.len() + 1..].starts_with(|c: char| c == '>' || c.is_ascii_whitespace());
-
-    if let Some(start) = lower.match_indices("<main").map(|m| m.0).find(|&at| opens(at, "main")) {
-        return element_at(html, &lower, start, "main");
-    }
-    for (at, _) in lower.match_indices('<') {
-        if let Some((name, attrs, _)) = tag_parts(&lower, at) {
-            if name != "main" && role_is_main(&attrs) {
-                return element_at(html, &lower, at, &name);
+/// `role="main"`, or a lone `<article>`. `None` when there is no such element.
+fn content<'t, 'a>(tokens: &'t [Token<'a>]) -> Option<&'t [Token<'a>]> {
+    // tags written inside scripts and templates are not elements of the page
+    let mut opens = Vec::new();
+    let mut hidden: Option<&str> = None;
+    for (at, token) in tokens.iter().enumerate() {
+        match token {
+            Token::Open(tag, attrs) if hidden.is_none() => {
+                if matches!(tag.as_str(), "script" | "style" | "template") {
+                    hidden = Some(tag);
+                } else {
+                    opens.push((at, tag.as_str(), attrs));
+                }
             }
+            Token::Close(tag) if hidden == Some(tag.as_str()) => hidden = None,
+            _ => {}
         }
     }
-    let articles: Vec<usize> = lower.match_indices("<article").map(|m| m.0).filter(|&at| opens(at, "article")).collect();
-    if let [start] = articles[..] {
-        return element_at(html, &lower, start, "article");
+    let is_main = |attrs: &[(String, String)]| attrs.iter().any(|(k, v)| k == "role" && v.trim().eq_ignore_ascii_case("main"));
+    let articles = opens.iter().filter(|o| o.1 == "article").count();
+    let &(start, name, _) = opens
+        .iter()
+        .find(|o| o.1 == "main")
+        .or_else(|| opens.iter().find(|o| is_main(o.2)))
+        .or_else(|| opens.iter().find(|o| o.1 == "article").filter(|_| articles == 1))?;
+    // up to the closing tag that belongs to it, counting elements of the same name inside
+    let mut depth = 0usize;
+    for (at, token) in tokens.iter().enumerate().skip(start) {
+        match token {
+            Token::Open(tag, _) if tag == name => depth += 1,
+            Token::Close(tag) if tag == name => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&tokens[start..=at]);
+                }
+            }
+            _ => {}
+        }
     }
-    html
+    Some(&tokens[start..])
 }
 
-fn element_at<'a>(html: &'a str, lower: &str, start: usize, name: &str) -> &'a str {
-    let close = format!("</{name}>");
-    let end = lower.rfind(&close).filter(|&end| end > start).unwrap_or(html.len());
-    &html[start..end]
-}
-
-/// The tag name, its attributes and the index after the opening tag at `at`.
-fn tag_parts(lower: &str, at: usize) -> Option<(String, String, usize)> {
-    let end = lower.get(at + 1..)?.find('>')? + at + 1;
-    let inner = &lower[at + 1..end];
-    if inner.starts_with('/') || inner.starts_with('!') {
-        return None;
-    }
-    let name_end = inner.find(|c: char| c.is_ascii_whitespace() || c == '/').unwrap_or(inner.len());
-    let name = &inner[..name_end];
-    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return None;
-    }
-    Some((name.to_string(), inner[name_end..].to_string(), end + 1))
-}
-
-fn role_is_main(attrs: &str) -> bool {
-    let c: Vec<char> = attrs.chars().collect();
-    for i in 0..c.len() {
-        if !c[i..].starts_with(&['r', 'o', 'l', 'e']) {
-            continue;
-        }
-        if i > 0 && !c[i - 1].is_ascii_whitespace() {
-            continue;
-        }
-        let mut at = i + 4;
-        while c.get(at).is_some_and(|ch| ch.is_ascii_whitespace()) {
-            at += 1;
-        }
-        if c.get(at) != Some(&'=') {
-            continue;
-        }
-        at += 1;
-        while c.get(at).is_some_and(|ch| ch.is_ascii_whitespace()) {
-            at += 1;
-        }
-        let quote = c.get(at).copied().filter(|ch| *ch == '"' || *ch == '\'');
-        if quote.is_some() {
-            at += 1;
-        }
-        let value: String = c[at..]
-            .iter()
-            .take_while(|&&ch| quote.is_some_and(|q| ch != q) || (quote.is_none() && !ch.is_ascii_whitespace() && ch != '>'))
-            .collect();
-        if value.eq_ignore_ascii_case("main") {
-            return true;
-        }
-    }
-    false
-}
-
-fn scan(html: &str) -> Vec<String> {
+fn scan(tokens: Vec<Token<'_>>) -> Vec<String> {
     let mut stack = vec![Frame { tag: String::new(), kind: Kind::Transparent, text: String::new(), cells: Vec::new(), depth: 0 }];
     let mut skip_depth = 0usize;
     let mut out: Vec<String> = Vec::new();
-    for tok in tokenize(html) {
+    for tok in tokens {
         match tok {
             Token::Open(tag, attrs) => open(&mut stack, &mut skip_depth, &mut out, tag, attrs),
             Token::Close(tag) => close(&mut stack, &mut skip_depth, &mut out, &tag),
@@ -590,6 +556,20 @@ mod tests {
         // several articles are not one page's content: keep everything
         let t = page(r#"<article>one</article><article>two</article>"#);
         assert!(t.contains("one") && t.contains("two"), "{t}");
+    }
+
+    #[test]
+    fn what_follows_the_content_element_is_left_out() {
+        let t = page(r#"<script>x = "<div role=main>";</script><div>menu</div><div role="main"><div><p>text</p></div><p>more</p></div><div>sidebar junk</div>"#);
+        assert!(t.contains("text") && t.contains("more"), "{t}");
+        assert!(!t.contains("menu") && !t.contains("sidebar"), "{t}");
+    }
+
+    #[test]
+    fn many_unfinished_tags_stay_quick() {
+        let start = std::time::Instant::now();
+        page(&format!("<p>x</p>{}", "<".repeat(400_000)));
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     }
 
     #[test]
