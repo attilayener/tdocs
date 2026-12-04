@@ -9,7 +9,7 @@ license = "MIT"
 members = ["crates/libtdocs"]
 
 [dependencies]
-libtdocs = { path = "crates/libtdocs", version = "0.1.0" }
+libtdocs = { path = "crates/libtdocs", version = "0.2.0" }
 crossterm = "0.28"
 dirs = "5"
 pdf-extract = { version = "0.7", optional = true }

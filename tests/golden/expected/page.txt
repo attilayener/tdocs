@@ -27,7 +27,7 @@ Code
 > quoted
 
   ▌ NOTE: callout
-[[wiki link]] and
+wiki link and
 
 Setext heading
 

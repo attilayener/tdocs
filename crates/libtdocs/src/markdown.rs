@@ -146,7 +146,7 @@ pub fn convert_marked(src: &str, label: &str, stem: &str) -> String {
         }
         if t.starts_with('|') {
             flush(&mut out, &mut para);
-            let cells: Vec<String> = t.trim_matches('|').split('|').map(|c| inline_marked(c.trim())).collect();
+            let cells: Vec<String> = split_cells(t).iter().map(|c| inline_marked(c.trim())).collect();
             let rule = cells.iter().all(|c| c.is_empty() || c.chars().all(|ch| ch == '-' || ch == ':' || ch == ' '));
             if !rule {
                 rows.push(cells);
@@ -307,6 +307,23 @@ fn number_in(text: &str, notes: &[(String, String)]) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// The cells of a table row; `\|` does not separate them.
+fn split_cells(row: &str) -> Vec<String> {
+    let row = row.strip_prefix('|').unwrap_or(row);
+    let row = row.strip_suffix('|').filter(|r| !r.ends_with('\\')).unwrap_or(row);
+    let mut cells = vec![String::new()];
+    let mut escaped = false;
+    for c in row.chars() {
+        if c == '|' && !escaped {
+            cells.push(String::new());
+        } else if let Some(cell) = cells.last_mut() {
+            cell.push(c);
+        }
+        escaped = c == '\\' && !escaped;
+    }
+    cells
 }
 
 /// The page line standing for a picture.
@@ -506,6 +523,12 @@ fn inline_plain(s: &str) -> String {
                 out.push(c[i + 1]);
                 i += 2;
             }
+            '!' if c.get(i + 1) == Some(&'[') && c.get(i + 2) == Some(&'[') => {
+                // an embed inside a line: shown as written
+                let end = (i + 3..c.len().saturating_sub(1)).find(|&j| c[j] == ']' && c[j + 1] == ']').map_or(i + 1, |j| j + 2);
+                out.extend(&c[i..end]);
+                i = end;
+            }
             '!' if c.get(i + 1) == Some(&'[') => {
                 // image: dropped
                 if let Some((_, end)) = link_at(&c, i + 1) {
@@ -634,7 +657,7 @@ fn link_at(c: &[char], i: usize) -> Option<(String, usize)> {
 /// `[[target|label]]` starting at `c[i] == '['`: the target, the label and the index after it.
 fn wiki_link(c: &[char], i: usize) -> Option<(String, String, usize)> {
     let end = (i + 2..c.len().checked_sub(1)?).find(|&j| c[j] == ']' && c[j + 1] == ']')?;
-    let inside: String = c[i + 2..end].iter().collect();
+    let inside: String = c[i + 2..end].iter().collect::<String>().replace("\\|", "|");
     let (target, label) = match inside.split_once('|') {
         Some((target, label)) => (target.trim(), label.trim()),
         None => {
@@ -666,6 +689,15 @@ mod tests {
             assert!(page.contains(part), "{part:?} missing in\n{page}");
         }
         assert!(!page.contains("[2]"), "{page}");
+    }
+
+    #[test]
+    fn wiki_links_work_inside_tables_and_embeds_stay_as_written() {
+        let page = convert_marked("| a | b |\n|---|---|\n| [[target\\|label]] | x |\n\nsee ![[inline]] here\n", "label", "stem");
+        let plain = strip(&page);
+        assert!(plain.contains("label │ x"), "{plain}");
+        assert!(!plain.contains("target") && plain.contains("see ![[inline]] here"), "{plain}");
+        assert!(page.contains(&format!("{}target{}", LINK_TARGET.0, LINK_TARGET.1)), "{page:?}");
     }
 
     #[test]

@@ -185,7 +185,7 @@ fn pieces(cell: &[char], width: usize) -> Vec<(usize, usize)> {
 
 /// Lays a table out in `width` cells by wrapping inside its widest columns. False when there are too
 /// many columns for that.
-fn narrow_table(lines: &[String], first: usize, width: usize, ranges: &[Range], rows: &mut Vec<Row>, row_of_line: &mut Vec<usize>) -> bool {
+fn narrow_table(lines: &[String], first: usize, width: usize, ranges: &[Range], wiki: &[Link], rows: &mut Vec<Row>, row_of_line: &mut Vec<usize>) -> bool {
     let indent = lines[0].chars().take_while(|&c| c == ' ').count().min(width / 4);
     let table: Vec<Vec<(usize, Vec<char>)>> = lines.iter().map(|l| if is_rule(l) { Vec::new() } else { cells_of(l) }).collect();
     let columns = table.iter().map(Vec::len).max().unwrap_or(0);
@@ -218,6 +218,7 @@ fn narrow_table(lines: &[String], first: usize, width: usize, ranges: &[Range], 
         for part in 0..cut.iter().map(Vec::len).max().unwrap_or(0).max(1) {
             let mut text = pad.clone();
             let mut styles = Vec::new();
+            let mut links = Vec::new();
             for c in 0..columns {
                 if c > 0 {
                     text.push_str(" │ ");
@@ -232,12 +233,17 @@ fn narrow_table(lines: &[String], first: usize, width: usize, ranges: &[Range], 
                             .filter(|r| r.line == line && r.start < end && r.end > start)
                             .map(|r| (r.start.max(start) - start + column, r.end.min(end) - start + column, r.style)),
                     );
+                    links.extend(
+                        wiki.iter()
+                            .filter(|l| l.line == line && l.start < end && l.end > start)
+                            .map(|l| (l.start.max(start) - start + column, l.end.min(end) - start + column, l.target.clone())),
+                    );
                     text.extend(&cell[from..to]);
                     used = cell[from..to].iter().map(|&c| char_width(c)).sum();
                 }
                 text.push_str(&" ".repeat(widths[c].saturating_sub(used)));
             }
-            rows.push(Row { text: text.trim_end().to_string(), line, kind: Kind::Normal, styles, links: Vec::new() });
+            rows.push(Row { text: text.trim_end().to_string(), line, kind: Kind::Normal, styles, links });
         }
         // once rows take several lines each, a rule keeps them apart
         if n > 1 && n + 1 < table.len() && cut.iter().any(|c| c.len() > 1) {
@@ -264,7 +270,7 @@ pub fn layout(page: &Page, width: usize) -> (Vec<Row>, Vec<usize>) {
         let table = table_length(&page.lines()[i..]);
         if table > 0 && page.lines()[i..i + table].iter().any(|l| display_width(l) > width - 1) {
             let ranges = &page.body().extras.styles;
-            if narrow_table(&page.lines()[i..i + table], i, width - 1, ranges, &mut rows, &mut row_of_line) {
+            if narrow_table(&page.lines()[i..i + table], i, width - 1, ranges, &page.body().extras.links, &mut rows, &mut row_of_line) {
                 next = i + table;
                 continue;
             }
@@ -370,14 +376,16 @@ mod tests {
         assert_eq!(table_length(&lines), 4);
         let (mut rows, mut row_of_line) = (Vec::new(), Vec::new());
         let range = Range { line: 12, start: 10, end: 16, style: Style::Bold };
-        assert!(narrow_table(&lines, 10, 28, &[range], &mut rows, &mut row_of_line));
+        let link = Link { line: 12, start: 10, end: 16, target: "there".into() };
+        assert!(narrow_table(&lines, 10, 28, &[range], &[link], &mut rows, &mut row_of_line));
         let text: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
         assert!(text.iter().all(|t| display_width(t) <= 28), "{text:?}");
         let bar = text[0].chars().position(|c| c == '│').unwrap();
         assert!(text.iter().filter(|t| t.contains('│')).all(|t| t.chars().position(|c| c == '│') == Some(bar)), "{text:?}");
         assert_eq!(row_of_line.len(), 4);
         assert_eq!(rows[row_of_line[2]].styles, [(10, 16, Style::Bold)]);
-        assert!(!narrow_table(&lines, 0, 9, &[], &mut rows, &mut row_of_line));
+        assert_eq!(rows[row_of_line[2]].links, [(10, 16, "there".to_string())]);
+        assert!(!narrow_table(&lines, 0, 9, &[], &[], &mut rows, &mut row_of_line));
     }
 
     #[test]

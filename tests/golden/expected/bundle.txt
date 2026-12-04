@@ -27,7 +27,7 @@ notes.md                                golden
        > quoted
 
          ▌ NOTE: callout
-       [[wiki link]] and
+       wiki link and
 
        Setext heading
 
