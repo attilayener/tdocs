@@ -4,6 +4,8 @@
 //! Android reader (which never looks at this file) keep working unchanged.
 //!
 //! Layout (little endian):
+//!
+//! ```text
 //!   magic   "PMIX"
 //!   u8      version (1)
 //!   u32     page_count
@@ -14,6 +16,7 @@
 //!   [u8]    term_blob            terms' bytes, concatenated in sorted order
 //!   [entry; term_count]   per term: u8 flag (1 = common, no postings), u32 postings_off, u32 postings_len
 //!   [u8]    postings_blob         delta varint-encoded ascending page indices, per term
+//! ```
 //!
 //! A term in > `COMMON_FRACTION` of the pack's pages is flagged common and stores no postings: it
 //! never narrows the candidate set (the existing scorer still verifies the match on the candidates).
@@ -62,12 +65,14 @@ fn push_token(out: &mut Vec<String>, t: &str) {
 
 // ---- building ----------------------------------------------------------------------------------
 
+/// Collects the words of a pack's pages and writes its search index.
 pub struct Builder {
     page_count: u32,
     terms: BTreeMap<String, Vec<u32>>, // term -> ascending, deduped page indices
 }
 
 impl Builder {
+    /// An empty index.
     pub fn new() -> Self {
         Builder { page_count: 0, terms: BTreeMap::new() }
     }
@@ -83,6 +88,7 @@ impl Builder {
         }
     }
 
+    /// Writes the index file.
     pub fn write(&self, path: &Path) -> io::Result<()> {
         let threshold = (self.page_count as f64 * COMMON_FRACTION).ceil() as usize;
         let mut term_blob = Vec::new();
@@ -155,6 +161,9 @@ fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u32> {
     }
 }
 
+/// More pages than any pack holds.
+const MAX_PAGES: u32 = 5_000_000;
+
 // ---- reading -------------------------------------------------------------------------------------
 
 struct Entry {
@@ -163,6 +172,7 @@ struct Entry {
     len: u32,
 }
 
+/// A search index read from disk.
 pub struct Reader {
     page_count: u32,
     term_offsets: Vec<u32>,
@@ -178,6 +188,7 @@ enum PrefixResult {
 }
 
 impl Reader {
+    /// Reads an index file. `None` when it is missing or damaged; the caller then scans the pages.
     pub fn open(path: &Path) -> Option<Reader> {
         let data = fs::read(path).ok()?;
         Self::parse(&data)
@@ -197,8 +208,16 @@ impl Reader {
         }
         let page_count = u32::from_le_bytes(data.get(pos..pos + 4)?.try_into().ok()?);
         pos += 4;
+        // a query may list every page, so a damaged count must not ask for gigabytes
+        if page_count > MAX_PAGES {
+            return None;
+        }
         let term_count = u32::from_le_bytes(data.get(pos..pos + 4)?.try_into().ok()?) as usize;
         pos += 4;
+        // each term needs more than four bytes of file: a larger count is damage, and must not size an allocation
+        if term_count > data.len() / 4 {
+            return None;
+        }
         let mut term_offsets = Vec::with_capacity(term_count + 1);
         for _ in 0..=term_count {
             term_offsets.push(u32::from_le_bytes(data.get(pos..pos + 4)?.try_into().ok()?));
@@ -206,8 +225,11 @@ impl Reader {
         }
         let blob_len = u32::from_le_bytes(data.get(pos..pos + 4)?.try_into().ok()?) as usize;
         pos += 4;
-        let term_blob = data.get(pos..pos + blob_len)?.to_vec();
+        let term_blob = data.get(pos..pos.checked_add(blob_len)?)?.to_vec();
         pos += blob_len;
+        if term_offsets.windows(2).any(|w| w[0] > w[1]) || term_offsets.last().is_some_and(|&end| end as usize > term_blob.len()) {
+            return None;
+        }
         let mut entries = Vec::with_capacity(term_count);
         for _ in 0..term_count {
             let flag = *data.get(pos)?;
@@ -219,6 +241,9 @@ impl Reader {
             entries.push(Entry { common: flag == 1, off, len });
         }
         let postings = data.get(pos..)?.to_vec();
+        if entries.iter().any(|e| e.off.checked_add(e.len).map_or(true, |end| end as usize > postings.len())) {
+            return None;
+        }
         Some(Reader { page_count, term_offsets, term_blob, entries, postings })
     }
 
@@ -257,7 +282,8 @@ impl Reader {
         let mut prev = 0u32;
         while pos < buf.len() {
             let Some(d) = read_varint(buf, &mut pos) else { break };
-            prev += d;
+            let Some(next) = prev.checked_add(d) else { break };
+            prev = next;
             out.push(prev);
         }
         out

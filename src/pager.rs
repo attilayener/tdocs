@@ -5,6 +5,9 @@
 //! page (both are handed back to `main.rs` as a `Nav`). Works on Windows, Linux, macOS and Android.
 
 use crate::index::Page;
+use crate::render::{layout, row_spans, Kind, Row};
+use libtdocs::style::Style;
+use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use crossterm::{
     cursor, event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     execute, queue,
@@ -83,6 +86,10 @@ const HELP: &[&str] = &[
     "tdocs      :grep regex  search every installed page (S)     :open name  jump to a page (O)",
     "          [ ] or left/right  previous/next page   c  contents   t  sections",
     "view      :set nu  :set rnu  line numbers (also nonu, nornu, nu!, rnu!; saved)",
+    "          v  select lines, y copies them",
+    "mouse     wheel scrolls   click places the cursor   drag selects, right click copies",
+    "          double click follows a [[link]] or searches the word   click the status bar for sections",
+    "          :set nomouse  hands the mouse back to the terminal",
     "other     :help or F1  this screen     q or :q  quit",
 ];
 
@@ -97,11 +104,17 @@ fn settings_file() -> std::path::PathBuf {
     crate::pack::data_dir().join("pager")
 }
 
+static MOUSE: AtomicBool = AtomicBool::new(true);
+/// Rows the wheel moves at one notch.
+const WHEEL: isize = 3;
+
 fn load_settings() {
     let text = std::fs::read_to_string(settings_file()).unwrap_or_default();
     let has = |w: &str| text.split_whitespace().any(|x| x == w);
     NUMBER.store(has("nu"), Relaxed);
     RELATIVE.store(has("rnu"), Relaxed);
+    // a host application's terminal view handles touches itself
+    MOUSE.store(if crate::host::active() { has("mouse") } else { !has("nomouse") }, Relaxed);
 }
 
 fn save_settings() {
@@ -112,24 +125,16 @@ fn save_settings() {
     if RELATIVE.load(Relaxed) {
         words.push("rnu");
     }
+    if !MOUSE.load(Relaxed) {
+        words.push("nomouse");
+    } else if crate::host::active() {
+        words.push("mouse");
+    }
     let path = settings_file();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     let _ = std::fs::write(path, words.join(" "));
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Kind {
-    Normal,
-    Heading,
-    Dim,
-}
-
-struct Row {
-    text: String,
-    line: usize,
-    kind: Kind,
 }
 
 enum Mode {
@@ -159,6 +164,8 @@ struct Pager<'a> {
     width: usize,
     height: usize,
     terms: Vec<String>,
+    /// rows that show part of a picture, by row number
+    art: std::collections::HashMap<usize, Vec<crate::picture::Cell>>,
     /// (row, start char, length in chars)
     matches: Vec<(usize, usize, usize)>,
     current: Option<usize>,
@@ -173,6 +180,44 @@ struct Pager<'a> {
     case_sensitive: bool,
     /// position in the prompt history, `usize::MAX` when not browsing
     hist_pos: usize,
+    /// line the left button went down on, while it is held
+    press: Option<usize>,
+    /// row and time of the last click, to tell a double click
+    clicked: Option<(usize, std::time::Instant)>,
+}
+
+/// Takes the mouse from the terminal, or gives it back.
+fn set_mouse(on: bool) {
+    static TAKEN: AtomicBool = AtomicBool::new(false);
+    if TAKEN.swap(on, Relaxed) != on {
+        let _ = if on {
+            execute!(io::stdout(), crossterm::event::EnableMouseCapture)
+        } else {
+            execute!(io::stdout(), crossterm::event::DisableMouseCapture)
+        };
+    }
+}
+
+/// The target of a `[[page]]` or `[[page|label]]` that covers `column`.
+fn link_under(chars: &[char], column: usize) -> Option<String> {
+    let open = (0..=column.min(chars.len().checked_sub(2)?)).rev().find(|&i| chars[i..].starts_with(&['[', '[']))?;
+    let close = (open + 2..chars.len() - 1).find(|&i| chars[i..].starts_with(&[']', ']']))?;
+    if column > close + 1 {
+        return None;
+    }
+    let inside: String = chars[open + 2..close].iter().collect();
+    let target = inside.split(['|', '#']).next()?.trim().to_string();
+    (!target.is_empty()).then_some(target)
+}
+
+/// The word covering `column`, empty if there is none.
+fn word_under(chars: &[char], column: usize) -> String {
+    let part = |c: &char| c.is_alphanumeric() || *c == '_';
+    if !chars.get(column).is_some_and(part) {
+        return String::new();
+    }
+    let start = (0..column).rev().take_while(|&i| part(&chars[i])).last().unwrap_or(column);
+    chars[start..].iter().take_while(|c| part(c)).collect()
 }
 
 struct RawGuard;
@@ -187,6 +232,7 @@ impl RawGuard {
 
 impl Drop for RawGuard {
     fn drop(&mut self) {
+        set_mouse(false);
         let _ = execute!(io::stdout(), cursor::Show, terminal::LeaveAlternateScreen);
         let _ = terminal::disable_raw_mode();
     }
@@ -196,6 +242,7 @@ impl Drop for RawGuard {
 pub fn run(page: &Page, start_line: usize, terms: Vec<String>, note: &str) -> io::Result<Option<Nav>> {
     let _guard = RawGuard::new()?;
     load_settings();
+    set_mouse(MOUSE.load(Relaxed));
     let (w, h) = terminal::size()?;
     let mut p = Pager {
         page,
@@ -210,6 +257,7 @@ pub fn run(page: &Page, start_line: usize, terms: Vec<String>, note: &str) -> io
         width: w as usize,
         height: h as usize,
         terms,
+        art: Default::default(),
         matches: Vec::new(),
         current: None,
         mode: Mode::Normal,
@@ -219,6 +267,8 @@ pub fn run(page: &Page, start_line: usize, terms: Vec<String>, note: &str) -> io
         search_fwd: true,
         case_sensitive: false,
         hist_pos: usize::MAX,
+        press: None,
+        clicked: None,
     };
     if let Some(pat) = p.terms.first().and_then(|t| t.strip_prefix(REGEX_MARK)).map(String::from) {
         p.set_pattern(&pat);
@@ -245,6 +295,11 @@ pub fn run(page: &Page, start_line: usize, terms: Vec<String>, note: &str) -> io
                 }
                 Event::Key(k) if k.kind != KeyEventKind::Release => {
                     if p.key(k) {
+                        return Ok(p.go.take());
+                    }
+                }
+                Event::Mouse(m) => {
+                    if p.mouse(m) {
                         return Ok(p.go.take());
                     }
                 }
@@ -374,6 +429,14 @@ impl<'a> Pager<'a> {
         self.set_cursor(i);
     }
 
+    fn jump_to_section(&mut self, section: usize) {
+        let line = self.page.sections()[section].line;
+        self.mode = Mode::Normal;
+        self.top = self.row_of_line.get(line).copied().unwrap_or(0);
+        self.clamp();
+        self.cursor = line.min(self.last_line());
+    }
+
     /// Runs a `:` command. Returns true to quit.
     fn command(&mut self, cmd: &str) -> bool {
         let cmd = cmd.trim();
@@ -400,6 +463,7 @@ impl<'a> Pager<'a> {
                 let target = match name {
                     "nu" | "number" => &NUMBER,
                     "rnu" | "relativenumber" => &RELATIVE,
+                    "mouse" => &MOUSE,
                     _ => {
                         self.note = format!("unknown option: {o}");
                         continue;
@@ -408,6 +472,7 @@ impl<'a> Pager<'a> {
                 target.store(flag.unwrap_or_else(|| !target.load(Relaxed)), Relaxed);
             }
             save_settings();
+            set_mouse(MOUSE.load(Relaxed));
             self.relayout();
         } else if matches!(cmd, "help" | "h") {
             self.mode = Mode::Help;
@@ -433,20 +498,38 @@ impl<'a> Pager<'a> {
 
     fn layout(&mut self) {
         let width = self.width.saturating_sub(self.gutter_width()).max(20);
-        self.rows.clear();
+        (self.rows, self.row_of_line) = layout(self.page, width);
+        self.add_pictures(width);
+    }
+
+    /// Puts the rows of each picture under the line that names it. They count as rows of that line, so
+    /// moving and scrolling treat them like wrapped text. Without colour there is only the line.
+    fn add_pictures(&mut self, width: usize) {
+        self.art.clear();
+        let pictures = &self.page.body().extras.pictures;
+        let Some(folder) = self.page.pack_dir() else { return };
+        if pictures.is_empty() || std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+            return;
+        }
+        let columns = width.saturating_sub(4).min(100) as u32;
+        let height = self.height.saturating_sub(4).clamp(4, 40) as u32;
+        let plain = std::mem::take(&mut self.rows);
         self.row_of_line.clear();
-        let headings: Vec<usize> = self.page.sections().iter().map(|s| s.line).collect();
-        for (i, line) in self.page.lines().iter().enumerate() {
-            self.row_of_line.push(self.rows.len());
-            let kind = if headings.contains(&i) {
-                Kind::Heading
-            } else if i == 0 {
-                Kind::Dim
-            } else {
-                Kind::Normal
-            };
-            for piece in wrap(line, width - 1) {
-                self.rows.push(Row { text: piece, line: i, kind });
+        let mut plain = plain.into_iter().peekable();
+        while let Some(row) = plain.next() {
+            let line = row.line;
+            while self.row_of_line.len() <= line {
+                self.row_of_line.push(self.rows.len());
+            }
+            self.rows.push(row);
+            if plain.peek().is_some_and(|next| next.line == line) {
+                continue;
+            }
+            for picture in pictures.iter().filter(|p| p.line == line) {
+                for cells in crate::picture::cells(folder, &picture.src, columns, height).unwrap_or_default() {
+                    self.art.insert(self.rows.len(), cells);
+                    self.rows.push(Row { text: String::new(), line, kind: Kind::Normal, styles: Vec::new() });
+                }
             }
         }
     }
@@ -620,11 +703,8 @@ impl<'a> Pager<'a> {
                     KeyCode::Home | KeyCode::Char('g') => *sel = 0,
                     KeyCode::End | KeyCode::Char('G') => *sel = n - 1,
                     KeyCode::Enter => {
-                        let line = self.page.sections()[*sel].line;
-                        self.mode = Mode::Normal;
-                        self.top = self.row_of_line.get(line).copied().unwrap_or(0);
-                        self.clamp();
-                        self.cursor = line.min(self.last_line());
+                        let chosen = *sel;
+                        self.jump_to_section(chosen);
                     }
                     _ => {}
                 }
@@ -642,8 +722,7 @@ impl<'a> Pager<'a> {
                 KeyCode::Char('v') | KeyCode::Char(' ') => self.select_to(Some(mark.unwrap_or(cur)), cur),
                 KeyCode::Enter | KeyCode::Char('y') => {
                     let a = mark.unwrap_or(cur);
-                    self.send_lines(a.min(cur), a.max(cur));
-                    return true;
+                    return self.take_lines(a.min(cur), a.max(cur));
                 }
                 _ => {}
             }
@@ -746,12 +825,8 @@ impl<'a> Pager<'a> {
                 self.mode = Mode::Toc(self.page.section_at(line));
             }
             KeyCode::Char('v') => {
-                if crate::host::active() {
-                    let line = self.rows.get(self.top).map_or(0, |r| r.line);
-                    self.mode = Mode::Select(None, line);
-                } else {
-                    self.note = "line selection is for the phone app".into();
-                }
+                let line = self.rows.get(self.top).map_or(0, |r| r.line);
+                self.mode = Mode::Select(None, line);
             }
             KeyCode::F(1) | KeyCode::Char('h') => self.mode = Mode::Help,
             _ => {}
@@ -771,12 +846,129 @@ impl<'a> Pager<'a> {
         self.clamp();
     }
 
-    /// Sends lines `a..=b` to the host (the Sandbox editor), minus their common indent.
-    fn send_lines(&self, a: usize, b: usize) {
+    /// Gives lines `a..=b` to the host's editor and closes (true), or copies them and stays.
+    fn take_lines(&mut self, a: usize, b: usize) -> bool {
+        let text = self.lines_text(a, b);
+        self.mode = Mode::Normal;
+        if crate::host::active() {
+            crate::host::emit(&format!("insert {}", crate::host::base64(text.as_bytes())));
+            return true;
+        }
+        crate::clipboard::copy(&text);
+        self.note = format!("copied {} line{}", b - a + 1, if a == b { "" } else { "s" });
+        false
+    }
+
+    /// Lines `a..=b` of the page without their common indent.
+    fn lines_text(&self, a: usize, b: usize) -> String {
         let lines: Vec<&String> = self.page.lines()[a..=b].iter().collect();
         let indent = lines.iter().filter(|l| !l.trim().is_empty()).map(|l| l.len() - l.trim_start().len()).min().unwrap_or(0);
         let text: Vec<String> = lines.iter().map(|l| if l.len() >= indent { l[indent..].to_string() } else { String::new() }).collect();
-        crate::host::emit(&format!("insert {}", crate::host::base64(text.join("\n").as_bytes())));
+        text.join("\n")
+    }
+
+    /// Wheel scrolls; a click places the cursor (in the section list, opens; on the status bar, lists
+    /// the sections); a drag selects lines; a double click follows a link or searches for the word.
+    /// Returns true to leave the page.
+    fn mouse(&mut self, m: MouseEvent) -> bool {
+        let (column, y, body) = (m.column as usize, m.row as usize, self.body_height());
+        if matches!(self.mode, Mode::Search(_) | Mode::Command(_)) {
+            return false;
+        }
+        let wheel = match m.kind {
+            MouseEventKind::ScrollUp => Some(-WHEEL),
+            MouseEventKind::ScrollDown => Some(WHEEL),
+            _ => None,
+        };
+        if let Mode::Toc(selected) = self.mode {
+            let sections = self.page.sections().len();
+            if let Some(by) = wheel {
+                self.mode = Mode::Toc(selected.saturating_add_signed(by.signum()).min(sections - 1));
+            } else if m.kind == MouseEventKind::Down(MouseButton::Left) {
+                let first = if selected >= body { selected + 1 - body } else { 0 };
+                if y < body && first + y < sections {
+                    self.jump_to_section(first + y);
+                } else {
+                    self.mode = Mode::Normal;
+                }
+            }
+            return false;
+        }
+        if let Mode::Help = self.mode {
+            if matches!(m.kind, MouseEventKind::Down(_)) {
+                self.mode = Mode::Normal;
+            }
+            return false;
+        }
+        if let Some(by) = wheel {
+            self.scroll_view(by);
+            return false;
+        }
+        let row = (self.top + y.min(body - 1)).min(self.rows.len().saturating_sub(1));
+        let Some(line) = self.rows.get(row).map(|r| r.line) else { return false };
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if y == body {
+                    self.mode = Mode::Toc(self.page.section_at(self.cursor));
+                    return false;
+                }
+                if y > body || self.top + y >= self.rows.len() {
+                    return false;
+                }
+                self.mode = Mode::Normal;
+                self.note.clear();
+                self.press = Some(line);
+                self.cursor = line;
+                self.sub = (line, row - self.row_of_line[line]);
+                let now = std::time::Instant::now();
+                let double = self.clicked.is_some_and(|(r, at)| r == row && now - at < Duration::from_millis(400));
+                self.clicked = (!double).then_some((row, now));
+                if double {
+                    self.press = None;
+                    return self.activate(row, column.saturating_sub(self.gutter_width()));
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let Some(from) = self.press else { return false };
+                // holding at an edge scrolls on
+                if y == 0 {
+                    self.scroll_view(-1);
+                } else if y + 1 >= body {
+                    self.scroll_view(1);
+                }
+                if line != from || matches!(self.mode, Mode::Select(..)) {
+                    self.mode = Mode::Select(Some(from), line);
+                    self.cursor = line;
+                    self.sub = (usize::MAX, 0);
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => self.press = None,
+            MouseEventKind::Down(MouseButton::Right) => {
+                if let Mode::Select(mark, cur) = self.mode {
+                    let a = mark.unwrap_or(cur);
+                    return self.take_lines(a.min(cur), a.max(cur));
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// A double click on `column` of a row.
+    fn activate(&mut self, row: usize, column: usize) -> bool {
+        let chars: Vec<char> = self.rows[row].text.chars().collect();
+        if let Some(target) = link_under(&chars, column) {
+            self.go = Some(Nav::Open(target, self.cursor));
+            return true;
+        }
+        let word = word_under(&chars, column);
+        if word.chars().count() > 1 {
+            self.set_pattern(&format!("\\b{}\\b", regex::escape(&word)));
+            self.find_matches();
+            self.current = self.matches.iter().position(|m| m.0 >= row);
+            self.search_fwd = true;
+        }
+        false
     }
 
     fn draw(&self) -> io::Result<()> {
@@ -901,31 +1093,48 @@ impl<'a> Pager<'a> {
         match row.kind {
             Kind::Heading => queue!(out, SetAttribute(Attribute::Bold), SetForegroundColor(Color::Yellow))?,
             Kind::Dim => queue!(out, SetForegroundColor(Color::DarkGrey))?,
+            Kind::Callout => queue!(out, SetForegroundColor(Color::Cyan))?,
             Kind::Normal => {}
         }
-        let mut i = 0;
-        while i < chars.len() {
-            if let Some(&(s, e, cur)) = hl.iter().find(|h| h.0 <= i && i < h.1) {
-                let end = e.min(chars.len());
-                let seg: String = chars[i..end].iter().collect();
-                let (bg, fg) = if cur { (Color::Yellow, Color::Black) } else { (Color::DarkYellow, Color::Black) };
-                queue!(out, SetBackgroundColor(bg), SetForegroundColor(fg), Print(seg), ResetColor)?;
-                if cursor_gutter.is_some() {
-                    queue!(out, SetBackgroundColor(cursor_bg))?;
-                }
-                match row.kind {
-                    Kind::Heading => queue!(out, SetAttribute(Attribute::Bold), SetForegroundColor(Color::Yellow))?,
-                    Kind::Dim => queue!(out, SetForegroundColor(Color::DarkGrey))?,
-                    Kind::Normal => {}
-                }
-                let _ = s;
-                i = end;
-            } else {
-                let next = hl.iter().filter(|h| h.0 > i).map(|h| h.0).min().unwrap_or(chars.len());
-                let seg: String = chars[i..next].iter().collect();
-                queue!(out, Print(seg))?;
-                i = next;
+        if let Some(cells) = self.art.get(&ri) {
+            queue!(out, SetAttribute(Attribute::Reset), ResetColor, Print("  "))?;
+            let rgb = |c: [u8; 3]| Color::Rgb { r: c[0], g: c[1], b: c[2] };
+            for &(upper, lower) in cells {
+                queue!(out, SetForegroundColor(rgb(upper)), SetBackgroundColor(rgb(lower)), Print('▀'))?;
             }
+            queue!(out, ResetColor)?;
+            return Ok(());
+        }
+        let marks: Vec<(usize, usize)> = hl.iter().map(|h| (h.0, h.1)).collect();
+        for (span, styles) in row_spans(row, &marks) {
+            // each piece starts from the look of its row
+            queue!(out, SetAttribute(Attribute::Reset), ResetColor)?;
+            if cursor_gutter.is_some() {
+                queue!(out, SetBackgroundColor(cursor_bg))?;
+            }
+            match row.kind {
+                // underlined too: many terminals show bold as no more than a brighter colour
+                Kind::Heading => queue!(out, SetAttribute(Attribute::Bold), SetAttribute(Attribute::Underlined), SetForegroundColor(Color::Yellow))?,
+                Kind::Dim => queue!(out, SetForegroundColor(Color::DarkGrey))?,
+                Kind::Callout => queue!(out, SetForegroundColor(Color::Cyan))?,
+                Kind::Normal => {}
+            }
+            for style in styles {
+                match style {
+                    Style::Bold => queue!(out, SetAttribute(Attribute::Bold))?,
+                    Style::Italic => queue!(out, SetAttribute(Attribute::Italic))?,
+                    Style::Code => queue!(out, SetForegroundColor(Color::Green))?,
+                }
+            }
+            if let Some(mark) = span.mark {
+                let bg = if hl[mark].2 { Color::Yellow } else { Color::DarkYellow };
+                queue!(out, SetBackgroundColor(bg), SetForegroundColor(Color::Black))?;
+            }
+            queue!(out, Print(span.text))?;
+        }
+        queue!(out, SetAttribute(Attribute::Reset), ResetColor)?;
+        if cursor_gutter.is_some() {
+            queue!(out, SetBackgroundColor(cursor_bg))?;
         }
         if let Some(gw) = cursor_gutter {
             let used = chars.len() + gw;
@@ -943,10 +1152,11 @@ impl<'a> Pager<'a> {
             return format!("{} · sections · enter jump  q back", self.page.id);
         }
         if let Mode::Select(mark, _) = self.mode {
+            let take = if crate::host::active() { "insert" } else { "copy" };
             return if mark.is_none() {
-                "select · j/k move  v mark start  y/enter insert this line  esc cancel".into()
+                format!("select · j/k move  v mark start  y/enter {take} this line  esc cancel")
             } else {
-                "select · j/k extend  y/enter insert  esc cancel".into()
+                format!("select · j/k or drag to extend  y/enter {take}  esc cancel")
             };
         }
         let sec = &self.page.sections()[self.page.section_at(self.cursor)].title;
@@ -983,44 +1193,6 @@ impl<'a> Pager<'a> {
 fn command_arg<'a>(cmd: &'a str, names: &[&str]) -> Option<&'a str> {
     let (head, rest) = cmd.split_once(char::is_whitespace).unwrap_or((cmd, ""));
     names.contains(&head).then(|| rest.trim())
-}
-
-/// Word-wraps `text` to `width` chars, keeping a leading indent on continuation lines of
-/// verbatim/bullet lines.
-fn wrap(text: &str, width: usize) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= width {
-        return vec![text.to_string()];
-    }
-    let indent = chars.iter().take_while(|&&c| c == ' ').count();
-    let hang = if text.trim_start().starts_with("* ") || text.trim_start().starts_with("> ") { indent + 2 } else { indent };
-    let hang = hang.min(width / 2);
-    let mut out = Vec::new();
-    let mut start = 0;
-    let mut first = true;
-    while start < chars.len() {
-        let pad = if first { 0 } else { hang };
-        let room = width - pad;
-        if chars.len() - start <= room {
-            out.push(format!("{}{}", " ".repeat(pad), chars[start..].iter().collect::<String>()));
-            break;
-        }
-        let mut cut = start + room;
-        // break at the last space within the window
-        if let Some(sp) = chars[start..cut].iter().rposition(|&c| c == ' ') {
-            if sp > 0 {
-                cut = start + sp;
-            }
-        }
-        let seg: String = chars[start..cut].iter().collect();
-        out.push(format!("{}{}", " ".repeat(pad), seg.trim_end()));
-        start = cut;
-        while start < chars.len() && chars[start] == ' ' {
-            start += 1;
-        }
-        first = false;
-    }
-    out
 }
 
 /// Interactive list of `(id, description)` items with type-to-filter. Enter returns the chosen item's
@@ -1179,7 +1351,8 @@ mod row_tests {
             width: 40,
             height: 12,
             terms: Vec::new(),
-            matches: Vec::new(),
+            art: Default::default(),
+        matches: Vec::new(),
             current: None,
             mode: Mode::Normal,
             note: String::new(),
@@ -1188,6 +1361,8 @@ mod row_tests {
             search_fwd: true,
             case_sensitive: false,
             hist_pos: usize::MAX,
+            press: None,
+            clicked: None,
         };
         p.layout();
         assert!(p.rows.len() > p.page.lines().len() + 3, "the long line wraps");
@@ -1203,5 +1378,22 @@ mod row_tests {
             assert_eq!(p.cur_row(), expected);
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod mouse_tests {
+    use super::{link_under, word_under};
+
+    #[test]
+    fn words_and_links_are_found_under_the_pointer() {
+        let row: Vec<char> = "see [[notes|my notes]] and read_it".chars().collect();
+        assert_eq!(link_under(&row, 9).as_deref(), Some("notes"));
+        assert_eq!(link_under(&row, 25), None);
+        assert_eq!(link_under(&row, 0), None);
+        assert_eq!(link_under(&[], 0), None);
+        assert_eq!(word_under(&row, 29), "read_it");
+        assert_eq!(word_under(&row, 3), "");
+        assert_eq!(word_under(&row, 99), "");
     }
 }

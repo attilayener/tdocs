@@ -10,21 +10,33 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use crate::style::{self, Extras};
+
 const BASE_INDENT: usize = 7;
 
+/// A heading of a page and where it is.
 pub struct Section {
+    /// The heading's text.
     pub title: String,
+    /// The line it starts on, counted from 0.
     pub line: usize,
 }
 
 /// The parsed text of a page; loaded on first use.
 #[derive(Default)]
 pub struct Body {
+    /// The page's title.
     pub title: String,
+    /// Other names the page answers to.
     pub aliases: Vec<String>,
+    /// The text, one entry per line.
     pub lines: Vec<String>,
+    /// The same lines in lower case, for matching.
     pub lower: Vec<String>,
+    /// The headings, in order.
     pub sections: Vec<Section>,
+    /// Emphasis, code and pictures.
+    pub extras: Extras,
 }
 
 enum Source {
@@ -33,12 +45,19 @@ enum Source {
     Bundle { path: PathBuf, off: u64, len: u64 },
 }
 
+/// One page of a pack. Its text is read from disk when first needed.
 pub struct Page {
+    /// Name such as `ts.classes`.
     pub id: String,
+    /// The part of the name before the first dot.
     pub topic: String,
+    /// The page's title.
     pub title: String,
+    /// Other names the page answers to.
     pub aliases: Vec<String>,
     source: Source,
+    /// From the pack's `styles.json`.
+    extras: Extras,
     body: OnceLock<Body>,
 }
 
@@ -50,8 +69,20 @@ impl Page {
                 Source::File(p) => fs::read(p).unwrap_or_default(),
                 Source::Bundle { path, off, len } => read_range(path, *off, *len).unwrap_or_default(),
             };
-            parse(&self.id, &String::from_utf8_lossy(&text))
+            let mut body = parse_marked(&self.id, &String::from_utf8_lossy(&text));
+            if matches!(self.source, Source::Bundle { .. }) {
+                body.extras = self.extras.clone();
+            }
+            body
         })
+    }
+
+    /// The folder of the pack the page was loaded from, where its pictures are.
+    pub fn pack_dir(&self) -> Option<&Path> {
+        match &self.source {
+            Source::Bundle { path, .. } => path.parent(),
+            Source::File(_) => None,
+        }
     }
 
     /// True when every token occurs in the page text (case-insensitive), without parsing the page.
@@ -73,14 +104,17 @@ impl Page {
         }
     }
 
+    /// The text, one entry per line.
     pub fn lines(&self) -> &Vec<String> {
         &self.body().lines
     }
 
+    /// The lines in lower case.
     pub fn lower(&self) -> &Vec<String> {
         &self.body().lower
     }
 
+    /// The headings, in order.
     pub fn sections(&self) -> &Vec<Section> {
         &self.body().sections
     }
@@ -107,16 +141,25 @@ fn read_range(path: &Path, off: u64, len: u64) -> io::Result<Vec<u8>> {
 
 /// One matching line of a page (`Index::grep`); `line` is 0-based.
 pub struct LineHit {
+    /// Page name.
     pub page: String,
+    /// Line number, counted from 0.
     pub line: usize,
+    /// The matching line.
     pub text: String,
 }
 
+/// A ranked search result.
 pub struct Hit {
+    /// Page name.
     pub page: String,
+    /// Index of the section within the page.
     pub section: usize,
+    /// Line number, counted from 0.
     pub line: usize,
+    /// A short piece of the matching text.
     pub snippet: String,
+    /// Higher ranks first.
     pub score: i32,
 }
 
@@ -141,8 +184,10 @@ struct PackIndex {
     reader: crate::searchidx::Reader,
 }
 
+/// The pages of one or more packs.
 #[derive(Default)]
 pub struct Index {
+    /// Pages by name.
     pub pages: BTreeMap<String, Page>,
     readers: Vec<PackIndex>,
 }
@@ -154,11 +199,15 @@ impl Index {
             if let Ok(meta) = serde_json::from_str::<BundleMeta>(&text) {
                 let path = dir.join("bundle.txt");
                 let ids: Vec<String> = meta.pages.iter().map(|bp| bp.id.clone()).collect();
+                let mut extras: BTreeMap<String, Extras> =
+                    fs::read(dir.join("styles.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
                 for bp in meta.pages {
                     let topic = bp.id.split('.').next().unwrap_or(&bp.id).to_string();
+                    let extras = extras.remove(&bp.id).unwrap_or_default();
                     self.pages.insert(
                         bp.id.clone(),
                         Page {
+                            extras,
                             id: bp.id,
                             topic,
                             title: bp.title,
@@ -205,17 +254,18 @@ impl Index {
 
     fn add(&mut self, id: &str, path: &Path) {
         let Ok(bytes) = fs::read(path) else { return };
-        let body = parse(id, &String::from_utf8_lossy(&bytes));
+        let body = parse_marked(id, &String::from_utf8_lossy(&bytes));
         let topic = id.split('.').next().unwrap_or(id).to_string();
         let cell = OnceLock::new();
         let (title, aliases) = (body.title.clone(), body.aliases.clone());
         let _ = cell.set(body);
         self.pages.insert(
             id.to_string(),
-            Page { id: id.to_string(), topic, title, aliases, source: Source::File(path.to_path_buf()), body: cell },
+            Page { id: id.to_string(), topic, title, aliases, source: Source::File(path.to_path_buf()), extras: Extras::default(), body: cell },
         );
     }
 
+    /// The page with exactly this name.
     pub fn page(&self, id: &str) -> Option<&Page> {
         self.pages.get(id)
     }
@@ -234,6 +284,7 @@ impl Index {
             .min_by_key(|p| rank(&p.topic))
     }
 
+    /// The topics that have pages.
     pub fn topics(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for p in self.pages.values() {
@@ -722,6 +773,23 @@ fn current_header(text: &str) -> std::borrow::Cow<'_, str> {
     format!("{}{}", text[..end].replacen("Sandbox manual", " tdocs manual ", 1), &text[end..]).into()
 }
 
+/// [`parse`] for text that may carry style marks: the page is that of the plain text, and the marks
+/// are kept only if they do not change how the page reads.
+fn parse_marked(id: &str, text: &str) -> Body {
+    let plain = style::strip(text);
+    let mut body = parse(id, &plain);
+    if matches!(plain, std::borrow::Cow::Owned(_)) {
+        let marked = parse(id, text);
+        let same = marked.lines.len() == body.lines.len() && marked.lines.iter().zip(&body.lines).all(|(m, p)| style::strip(m) == p.as_str());
+        if same {
+            for (number, line) in marked.lines.iter().enumerate() {
+                style::read_line(number, line, &mut body.extras);
+            }
+        }
+    }
+    body
+}
+
 fn parse(id: &str, text: &str) -> Body {
     let text = current_header(text);
     let raw: Vec<&str> = text.split('\n').collect();
@@ -747,7 +815,7 @@ fn parse(id: &str, text: &str) -> Body {
             continue;
         }
         let t: &str = if r.is_char_boundary(BASE_INDENT) { &r[BASE_INDENT..] } else { r.trim_start() };
-        if let Some(h) = t.strip_prefix(crate::md::HEADING_MARK) {
+        if let Some(h) = t.strip_prefix(crate::format::HEADING_MARK) {
             // explicit heading (converted markdown): any wording or case
             let h = h.trim();
             p.sections.push(Section { title: h.to_string(), line: p.lines.len() });
@@ -905,8 +973,9 @@ fn join(p: &mut Body, more: &str) {
     }
 }
 
-/// Packs `<pack_dir>/man/**.txt` into one `bundle.txt` plus a small `bundle.json` index and removes
-/// the loose files. Opening a pack then reads one small file; pages are parsed only when used.
+/// Packs `<pack_dir>/man/**.txt` into one `bundle.txt` plus a small `bundle.json` index and a search
+/// index. Opening a pack then reads one small file; pages are parsed only when used. The source files
+/// are left where they are: see [`build_bundle_and_remove_sources`].
 pub fn build_bundle(pack_dir: &Path) -> io::Result<()> {
     let mut ix = Index::default();
     ix.scan(&pack_dir.join("man"));
@@ -914,9 +983,19 @@ pub fn build_bundle(pack_dir: &Path) -> io::Result<()> {
     let mut off = 0u64;
     let mut meta = BundleMeta { pages: Vec::new() };
     let mut builder = crate::searchidx::Builder::new();
+    let mut styles: BTreeMap<&str, &Extras> = BTreeMap::new();
     for (idx, (id, page)) in ix.pages.iter().enumerate() {
         let Source::File(path) = &page.source else { continue };
-        let bytes = fs::read(path)?;
+        let mut bytes = fs::read(path)?;
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            if let std::borrow::Cow::Owned(plain) = style::strip(text) {
+                bytes = plain.into_bytes();
+                let extras = &page.body().extras;
+                if !extras.is_empty() {
+                    styles.insert(id, extras);
+                }
+            }
+        }
         builder.add(idx as u32, &String::from_utf8_lossy(&bytes));
         out.write_all(&bytes)?;
         meta.pages.push(BundlePage {
@@ -929,8 +1008,18 @@ pub fn build_bundle(pack_dir: &Path) -> io::Result<()> {
         off += bytes.len() as u64;
     }
     out.flush()?;
+    if styles.is_empty() {
+        let _ = fs::remove_file(pack_dir.join("styles.json"));
+    } else {
+        fs::write(pack_dir.join("styles.json"), serde_json::to_string(&styles).map_err(io::Error::other)?)?;
+    }
     fs::write(pack_dir.join("bundle.json"), serde_json::to_string(&meta).map_err(io::Error::other)?)?;
-    builder.write(&pack_dir.join("search.idx"))?;
+    builder.write(&pack_dir.join("search.idx"))
+}
+
+/// [`build_bundle`], then **deletes `<pack_dir>/man`**. Only for a folder the caller made itself.
+pub fn build_bundle_and_remove_sources(pack_dir: &Path) -> io::Result<()> {
+    build_bundle(pack_dir)?;
     fs::remove_dir_all(pack_dir.join("man"))
 }
 
@@ -964,7 +1053,7 @@ mod tests {
         for (id, text) in pages {
             fs::write(man.join(format!("{id}.txt")), text).unwrap();
         }
-        build_bundle(&dir).unwrap();
+        build_bundle_and_remove_sources(&dir).unwrap();
         dir
     }
 
