@@ -1,7 +1,8 @@
 # Changelog
 
-## 0.2.0 (not yet released)
+## 0.2.0 (4 December 2026)
 
+- Lines of code blocks are marked as such (`Kind::Code`), so that they can be set apart.
 - Wiki links show their label and keep their target: `Row` and `Extras` have a new `links` field.
 - Footnotes become numbered notes; plain Mermaid sequence diagrams and `RL`/`BT` flowcharts are drawn.
 - HTML is also read from `role="main"` or a lone `<article>`.
