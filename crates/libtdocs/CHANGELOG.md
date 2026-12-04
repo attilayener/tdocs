@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (not yet released)
+## 0.1.0 (4 December 2026)
 
 First release: Markdown and HTML conversion, packs and search, layout of pages into rows and spans.
 Aligned tables, callouts, simple Mermaid flowcharts, emphasis and picture references.
