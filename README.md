@@ -32,6 +32,16 @@ tdocs pack remove notes
 - tdocs copies your notes into a local pack under the data directory. It never changes the source.
 - It skips hidden folders, such as `.obsidian` and `.git`.
 
+## Install
+
+Download a build for Linux (x64), Windows (x64) or macOS (Apple silicon) from the [releases](https://github.com/tung1883/tdocs/releases), or use Homebrew:
+
+```
+brew install tung1883/tap/tdocs
+```
+
+Or build it with Rust: `cargo install --git https://github.com/tung1883/tdocs --locked`.
+
 ## How pages look
 
 Your own Markdown, HTML and PDF files keep their headings, bold, italic and code; code blocks sit on a shaded panel. Tables stay in columns at any window width, callouts keep their bar, simple Mermaid flowcharts are drawn as boxes, and local pictures are shown in terminals with 24-bit colour. Two-column PDFs are read one column after the other.

@@ -1,6 +1,6 @@
 [package]
 name = "tdocs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Terminal documentation reader: man-page style pages and ranked search for any language or tool, installed as packs"
 license = "MIT"

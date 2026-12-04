@@ -1,0 +1,59 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          # an older system, so that the program runs on older ones too
+          - os: ubuntu-22.04
+            name: linux-x64
+          - os: windows-latest
+            name: windows-x64
+          - os: macos-latest
+            name: macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        run: cargo test --release --workspace --locked
+      - name: Build
+        run: cargo build --release --locked
+      - name: Package
+        shell: bash
+        run: |
+          mkdir dist
+          ext=""; [ "$RUNNER_OS" = "Windows" ] && ext=".exe"
+          "target/release/tdocs$ext" --version
+          cp "target/release/tdocs$ext" README.md LICENSE dist/
+          cd dist
+          if [ "$RUNNER_OS" = "Windows" ]; then 7z a "../tdocs-${{ matrix.name }}.zip" .; else tar -czf "../tdocs-${{ matrix.name }}.tar.gz" .; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: tdocs-${{ matrix.name }}.*
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Create release with checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum tdocs-* > SHA256SUMS
+          # never "latest": the program downloads its doc packs from the release of that name
+          gh release create "$GITHUB_REF_NAME" tdocs-* SHA256SUMS --repo "$GITHUB_REPOSITORY" --title "tdocs ${GITHUB_REF_NAME#v}" --generate-notes --latest=false
