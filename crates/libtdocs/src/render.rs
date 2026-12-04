@@ -291,10 +291,13 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
             break;
         }
         let mut cut = start + room;
-        // break at the last space within the window
-        if let Some(sp) = chars[start..cut].iter().rposition(|&c| c == ' ') {
-            if sp > 0 {
-                cut = start + sp;
+        // A window ending on a space already ends at a word boundary; breaking
+        // at the last space inside it would push a word that fits exactly down.
+        if chars.get(cut) != Some(&' ') {
+            if let Some(sp) = chars[start..cut].iter().rposition(|&c| c == ' ') {
+                if sp > 0 {
+                    cut = start + sp;
+                }
             }
         }
         let seg: String = chars[start..cut].iter().collect();
@@ -351,7 +354,8 @@ mod tests {
     #[test]
     fn long_lines_wrap_at_spaces_and_hang_under_their_indent() {
         assert_eq!(wrap("short", 20), ["short"]);
-        assert_eq!(wrap("  * one two three four five", 14), ["  * one two", "    three", "    four five"]);
+        assert_eq!(wrap("  * one two three four five", 14), ["  * one two", "    three four", "    five"]);
+        assert_eq!(wrap("  * one two three four", 14), ["  * one two", "    three four"]);
         for width in [1, 2, 7, 19, 40] {
             assert!(wrap("averyveryveryverylongwordwithoutspaces and more", width.max(2)).iter().all(|r| r.chars().count() <= width.max(2)));
         }
