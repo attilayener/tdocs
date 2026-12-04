@@ -15,6 +15,7 @@ const ALWAYS_SKIP: &[&str] = &["script", "style", "head", "title", "nav", "svg",
 const VOID_TAGS: &[&str] =
     &["br", "img", "hr", "input", "meta", "link", "area", "base", "col", "embed", "source", "track", "wbr"];
 
+#[derive(Clone)]
 enum Token<'a> {
     Open(String, Vec<(String, String)>),
     Close(String),
@@ -32,9 +33,10 @@ pub fn convert(html: &str, label: &str, title_fallback: &str) -> Result<String, 
 pub fn convert_marked(html: &str, label: &str, title_fallback: &str) -> Result<String, String> {
     let html: String = html.chars().filter(|&ch| !style::is_mark(ch)).collect();
     let html: &str = &html;
-    let mut out = scan(main_of(html));
+    let tokens = tokenize(html);
+    let mut out = content(&tokens).map_or_else(Vec::new, |part| scan(part.to_vec()));
     if out.is_empty() {
-        out = scan(html);
+        out = scan(tokens);
     }
     if out.is_empty() {
         return Err("no extractable text".to_string());
@@ -67,22 +69,54 @@ struct Frame {
     depth: usize,
 }
 
-/// The `<main>` element, which holds a page's content without its menus and pop-ups; else everything.
-fn main_of(html: &str) -> &str {
-    let lower = html.to_ascii_lowercase();
-    let opens = |at: &usize| lower[at + 5..].starts_with(|c: char| c == '>' || c.is_ascii_whitespace());
-    let Some(start) = lower.match_indices("<main").map(|m| m.0).find(opens) else { return html };
-    match lower.rfind("</main>").filter(|&end| end > start) {
-        Some(end) => &html[start..end],
-        None => &html[start..],
+/// The element holding a page's content without its menus and pop-ups: `<main>`, an element with
+/// `role="main"`, or a lone `<article>`. `None` when there is no such element.
+fn content<'t, 'a>(tokens: &'t [Token<'a>]) -> Option<&'t [Token<'a>]> {
+    // tags written inside scripts and templates are not elements of the page
+    let mut opens = Vec::new();
+    let mut hidden: Option<&str> = None;
+    for (at, token) in tokens.iter().enumerate() {
+        match token {
+            Token::Open(tag, attrs) if hidden.is_none() => {
+                if matches!(tag.as_str(), "script" | "style" | "template") {
+                    hidden = Some(tag);
+                } else {
+                    opens.push((at, tag.as_str(), attrs));
+                }
+            }
+            Token::Close(tag) if hidden == Some(tag.as_str()) => hidden = None,
+            _ => {}
+        }
     }
+    let is_main = |attrs: &[(String, String)]| attrs.iter().any(|(k, v)| k == "role" && v.trim().eq_ignore_ascii_case("main"));
+    let articles = opens.iter().filter(|o| o.1 == "article").count();
+    let &(start, name, _) = opens
+        .iter()
+        .find(|o| o.1 == "main")
+        .or_else(|| opens.iter().find(|o| is_main(o.2)))
+        .or_else(|| opens.iter().find(|o| o.1 == "article").filter(|_| articles == 1))?;
+    // up to the closing tag that belongs to it, counting elements of the same name inside
+    let mut depth = 0usize;
+    for (at, token) in tokens.iter().enumerate().skip(start) {
+        match token {
+            Token::Open(tag, _) if tag == name => depth += 1,
+            Token::Close(tag) if tag == name => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&tokens[start..=at]);
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(&tokens[start..])
 }
 
-fn scan(html: &str) -> Vec<String> {
+fn scan(tokens: Vec<Token<'_>>) -> Vec<String> {
     let mut stack = vec![Frame { tag: String::new(), kind: Kind::Transparent, text: String::new(), cells: Vec::new(), depth: 0 }];
     let mut skip_depth = 0usize;
     let mut out: Vec<String> = Vec::new();
-    for tok in tokenize(html) {
+    for tok in tokens {
         match tok {
             Token::Open(tag, attrs) => open(&mut stack, &mut skip_depth, &mut out, tag, attrs),
             Token::Close(tag) => close(&mut stack, &mut skip_depth, &mut out, &tag),
@@ -507,6 +541,35 @@ mod tests {
         let t = page(r#"<div><h2>Keyboard shortcuts</h2></div><mainframe></mainframe><main class="x"><h1>Real</h1><p>text</p><p style="display: none">gone</p></main><footer>foot</footer>"#);
         assert!(t.contains("Real") && t.contains("text"), "{t}");
         assert!(!t.contains("Keyboard") && !t.contains("foot") && !t.contains("gone"), "{t}");
+    }
+
+    #[test]
+    fn role_main_and_a_lone_article_are_used_as_the_content() {
+        let t = page(r#"<nav>menu</nav><div role='main'><h1>Real</h1><p>text</p></div><footer>foot</footer>"#);
+        assert!(t.contains("Real") && t.contains("text"), "{t}");
+        assert!(!t.contains("menu") && !t.contains("foot"), "{t}");
+
+        let t = page(r#"<header>menu</header><article class="post"><h2>Story</h2><p>body</p></article><footer>foot</footer>"#);
+        assert!(t.contains("Story") && t.contains("body"), "{t}");
+        assert!(!t.contains("menu") && !t.contains("foot"), "{t}");
+
+        // several articles are not one page's content: keep everything
+        let t = page(r#"<article>one</article><article>two</article>"#);
+        assert!(t.contains("one") && t.contains("two"), "{t}");
+    }
+
+    #[test]
+    fn what_follows_the_content_element_is_left_out() {
+        let t = page(r#"<script>x = "<div role=main>";</script><div>menu</div><div role="main"><div><p>text</p></div><p>more</p></div><div>sidebar junk</div>"#);
+        assert!(t.contains("text") && t.contains("more"), "{t}");
+        assert!(!t.contains("menu") && !t.contains("sidebar"), "{t}");
+    }
+
+    #[test]
+    fn many_unfinished_tags_stay_quick() {
+        let start = std::time::Instant::now();
+        page(&format!("<p>x</p>{}", "<".repeat(400_000)));
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     }
 
     #[test]

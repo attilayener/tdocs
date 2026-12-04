@@ -59,6 +59,7 @@ fn flowcharts_of_any_shape() {
             source.push_str(&format!("{}n{}[node {}] -->{label} n{}", char::from(10), rng.below(nodes), rng.below(1000), rng.below(nodes)));
         }
         libtdocs::diagram::flowchart(&source);
+        libtdocs::diagram::sequence(&source.replace("flowchart TD", "sequenceDiagram").replace("-->", "->>"));
     });
 }
 

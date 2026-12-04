@@ -2,6 +2,7 @@
 //! a diagram is never shown with parts missing.
 
 mod layered;
+mod sequence;
 
 /// Widest drawing made; what would be wider is listed instead.
 const MAX_WIDTH: usize = 90;
@@ -117,6 +118,12 @@ pub fn flowchart(source: &str) -> Option<Vec<String>> {
             })
             .collect(),
     )
+}
+
+/// Draws the source of a plain `sequenceDiagram` block, or `None` when it holds
+/// anything other than participants and `->>` / `-->>` messages.
+pub fn sequence(source: &str) -> Option<Vec<String>> {
+    sequence::draw(source)
 }
 
 fn width(text: &str) -> usize {

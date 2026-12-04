@@ -1,7 +1,7 @@
 //! Markdown to page text.
 
 use crate::format::{collapse_blanks, decode_entity, ensure_title_heading, table, HEADING_MARK, IND};
-use crate::style::{self, strip, wrap, BOLD, CODE, ITALIC, PICTURE};
+use crate::style::{self, strip, wrap, BOLD, CODE, ITALIC, LINK_LABEL, LINK_TARGET, PICTURE};
 
 
 /// Converts one markdown source. `label` goes in the header line; `stem` titles notes without a heading.
@@ -14,6 +14,8 @@ pub fn convert(src: &str, label: &str, stem: &str) -> String {
 pub fn convert_marked(src: &str, label: &str, stem: &str) -> String {
     let src: String = src.chars().filter(|&c| !style::is_mark(c)).collect();
     let (fm_title, body) = front_matter(&src);
+    let (body, footnotes) = extract_footnotes(&body);
+    let body = number_footnote_refs(&body, &footnotes);
     let mut out: Vec<String> = Vec::new();
     let mut para: Vec<String> = Vec::new();
     let mut in_code = false;
@@ -144,7 +146,7 @@ pub fn convert_marked(src: &str, label: &str, stem: &str) -> String {
         }
         if t.starts_with('|') {
             flush(&mut out, &mut para);
-            let cells: Vec<String> = t.trim_matches('|').split('|').map(|c| inline_marked(c.trim())).collect();
+            let cells: Vec<String> = split_cells(t).iter().map(|c| inline_marked(c.trim())).collect();
             let rule = cells.iter().all(|c| c.is_empty() || c.chars().all(|ch| ch == '-' || ch == ':' || ch == ' '));
             if !rule {
                 rows.push(cells);
@@ -205,12 +207,123 @@ pub fn convert_marked(src: &str, label: &str, stem: &str) -> String {
     }
     draw_table(&mut out, &mut rows);
     flush(&mut out, &mut para);
+    if !footnotes.is_empty() {
+        heading(&mut out, "Footnotes");
+        for (i, (_, note)) in footnotes.iter().enumerate() {
+            out.push(format!("{IND}[{}]: {}", i + 1, inline_marked(note)));
+            out.push(String::new());
+        }
+    }
     while out.last().map_or(false, |l| l.is_empty()) {
         out.pop();
     }
     let title = fm_title.unwrap_or_else(|| stem.to_string());
     ensure_title_heading(&mut out, &title);
     collapse_blanks(&format!("{label}\n\n{}\n", out.join("\n")))
+}
+
+/// True for a line that opens or closes a fenced code block.
+fn is_fence(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with("```") || t.starts_with("~~~")
+}
+
+/// Removes `[^label]: note` definitions from the body and returns them in order, with any
+/// indented continuation lines joined to the note. Code blocks are left alone.
+fn extract_footnotes(body: &str) -> (String, Vec<(String, String)>) {
+    let mut notes = Vec::new();
+    let mut kept = Vec::new();
+    let mut fenced = false;
+    let mut lines = body.lines().peekable();
+    while let Some(line) = lines.next() {
+        if is_fence(line) {
+            fenced = !fenced;
+        }
+        let definition = line.trim().strip_prefix("[^").and_then(|rest| rest.split_once("]:")).filter(|(label, _)| !fenced && !label.trim().is_empty());
+        let Some((label, note)) = definition else {
+            kept.push(line);
+            continue;
+        };
+        let mut note = note.trim().to_string();
+        while let Some(next) = lines.peek().filter(|next| (next.starts_with("   ") || next.starts_with('\t')) && !is_fence(next)) {
+            note.push(' ');
+            note.push_str(next.trim());
+            lines.next();
+        }
+        notes.push((label.trim().to_string(), note));
+    }
+    (kept.join("\n"), notes)
+}
+
+/// Replaces `[^label]` in the text with its number, leaving unknown labels and code as they were.
+fn number_footnote_refs(body: &str, notes: &[(String, String)]) -> String {
+    if notes.is_empty() {
+        return body.to_string();
+    }
+    let mut fenced = false;
+    let lines: Vec<String> = body
+        .lines()
+        .map(|line| {
+            if is_fence(line) {
+                fenced = !fenced;
+                return line.to_string();
+            }
+            if fenced {
+                return line.to_string();
+            }
+            // every other stretch between backticks is code, unless the last backtick has no partner
+            let parts: Vec<&str> = line.split('`').collect();
+            let numbered: Vec<String> = parts
+                .iter()
+                .enumerate()
+                .map(|(i, part)| if i % 2 == 1 && i + 1 < parts.len() { part.to_string() } else { number_in(part, notes) })
+                .collect();
+            numbered.join("`")
+        })
+        .collect();
+    lines.join("\n")
+}
+
+fn number_in(text: &str, notes: &[(String, String)]) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("[^") {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let found = rest[2..].find(']').and_then(|end| Some((end, notes.iter().position(|(name, _)| name == &rest[2..2 + end])?)));
+        match found {
+            Some((end, number)) => {
+                if out.chars().last().is_some_and(|c| c.is_alphanumeric()) {
+                    out.push(' ');
+                }
+                out.push_str(&format!("[{}]", number + 1));
+                rest = &rest[end + 3..];
+            }
+            None => {
+                out.push_str("[^");
+                rest = &rest[2..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The cells of a table row; `\|` does not separate them.
+fn split_cells(row: &str) -> Vec<String> {
+    let row = row.strip_prefix('|').unwrap_or(row);
+    let row = row.strip_suffix('|').filter(|r| !r.ends_with('\\')).unwrap_or(row);
+    let mut cells = vec![String::new()];
+    let mut escaped = false;
+    for c in row.chars() {
+        if c == '|' && !escaped {
+            cells.push(String::new());
+        } else if let Some(cell) = cells.last_mut() {
+            cell.push(c);
+        }
+        escaped = c == '\\' && !escaped;
+    }
+    cells
 }
 
 /// The page line standing for a picture.
@@ -246,7 +359,13 @@ fn draw_table(out: &mut Vec<String>, rows: &mut Vec<Vec<String>>) {
 
 /// A Mermaid block: drawn when it is a simple flowchart, else shown as its source.
 fn draw_diagram(out: &mut Vec<String>, source: &[String]) {
-    let lines = crate::diagram::flowchart(&source.join("\n")).unwrap_or_else(|| source.to_vec());
+    let joined = source.join("\n");
+    let lines = if joined.trim_start().starts_with("sequenceDiagram") {
+        crate::diagram::sequence(&joined)
+    } else {
+        crate::diagram::flowchart(&joined)
+    }
+    .unwrap_or_else(|| source.to_vec());
     for line in lines {
         out.push(if line.trim().is_empty() { String::new() } else { format!("{IND}  {line}") });
     }
@@ -404,6 +523,12 @@ fn inline_plain(s: &str) -> String {
                 out.push(c[i + 1]);
                 i += 2;
             }
+            '!' if c.get(i + 1) == Some(&'[') && c.get(i + 2) == Some(&'[') => {
+                // an embed inside a line: shown as written
+                let end = (i + 3..c.len().saturating_sub(1)).find(|&j| c[j] == ']' && c[j + 1] == ']').map_or(i + 1, |j| j + 2);
+                out.extend(&c[i..end]);
+                i = end;
+            }
             '!' if c.get(i + 1) == Some(&'[') => {
                 // image: dropped
                 if let Some((_, end)) = link_at(&c, i + 1) {
@@ -414,7 +539,20 @@ fn inline_plain(s: &str) -> String {
                 }
             }
             '[' => {
-                if let Some((label, end)) = link_at(&c, i) {
+                if c.get(i + 1) == Some(&'[') {
+                    if let Some((target, label, end)) = wiki_link(&c, i) {
+                        out.push(LINK_TARGET.0);
+                        out.push_str(&target);
+                        out.push(LINK_TARGET.1);
+                        out.push(LINK_LABEL.0);
+                        out.push_str(&inline_plain(&label));
+                        out.push(LINK_LABEL.1);
+                        i = end;
+                    } else {
+                        out.push(ch);
+                        i += 1;
+                    }
+                } else if let Some((label, end)) = link_at(&c, i) {
                     out.push_str(&inline_plain(&label));
                     i = end;
                 } else {
@@ -516,9 +654,58 @@ fn link_at(c: &[char], i: usize) -> Option<(String, usize)> {
     Some((label, end + 1))
 }
 
+/// `[[target|label]]` starting at `c[i] == '['`: the target, the label and the index after it.
+fn wiki_link(c: &[char], i: usize) -> Option<(String, String, usize)> {
+    let end = (i + 2..c.len().checked_sub(1)?).find(|&j| c[j] == ']' && c[j + 1] == ']')?;
+    let inside: String = c[i + 2..end].iter().collect::<String>().replace("\\|", "|");
+    let (target, label) = match inside.split_once('|') {
+        Some((target, label)) => (target.trim(), label.trim()),
+        None => {
+            let target = inside.split_once('#').map_or(inside.as_str(), |(t, _)| t).trim();
+            (target, target)
+        }
+    };
+    (!target.is_empty() && !label.is_empty()).then(|| (target.to_string(), label.to_string(), end + 2))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn footnotes_become_numbered_references_and_a_section() {
+        let page = convert("Text[^1] and more[^note].\n\n[^1]: first note\n[^note]: second note with\n   a second line\n", "label", "stem");
+        assert!(page.contains("Text [1] and more [2]."), "{page:?}");
+        assert!(page.contains("Footnotes"), "{page:?}");
+        assert!(page.contains("[1]: first note"), "{page:?}");
+        assert!(page.contains("[2]: second note with a second line"), "{page:?}");
+        assert!(!page.contains("[^1]:"), "{page:?}");
+    }
+
+    #[test]
+    fn footnote_syntax_inside_code_is_left_alone() {
+        let page = convert("Real[^1].\n\n```\n[^1]: inside code\nlet r = \"[^1]\";\n```\n\nInline `a[^1]b`.\n\n[^1]: the note\n", "label", "stem");
+        for part in ["Real [1].", "[^1]: inside code", "let r = \"[^1]\";", "Inline a[^1]b.", "[1]: the note"] {
+            assert!(page.contains(part), "{part:?} missing in\n{page}");
+        }
+        assert!(!page.contains("[2]"), "{page}");
+    }
+
+    #[test]
+    fn wiki_links_work_inside_tables_and_embeds_stay_as_written() {
+        let page = convert_marked("| a | b |\n|---|---|\n| [[target\\|label]] | x |\n\nsee ![[inline]] here\n", "label", "stem");
+        let plain = strip(&page);
+        assert!(plain.contains("label │ x"), "{plain}");
+        assert!(!plain.contains("target") && plain.contains("see ![[inline]] here"), "{plain}");
+        assert!(page.contains(&format!("{}target{}", LINK_TARGET.0, LINK_TARGET.1)), "{page:?}");
+    }
+
+    #[test]
+    fn wiki_links_show_their_label_instead_of_the_target() {
+        assert_eq!(inline("see [[compaction-scheduler|the scheduler note]] now"), "see the scheduler note now");
+        assert_eq!(inline("see [[notes#section]]"), "see notes");
+        assert_eq!(inline("[[broken|]]"), "[[broken|]]");
+    }
 
     #[test]
     fn lists_keep_their_shape_inside_callouts_and_quotes() {
