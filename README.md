@@ -1,6 +1,6 @@
 # tdocs
 
-tdocs shows documentation in your terminal, in the style of man pages. Here are some commands showing you how to use it:
+tdocs shows documentation in your terminal, in the style of man pages. These commands show how to use it:
 
     tdocs pack install all          # or pick: c js py rust go zig (check tdocs pack list for all packages)
     tdocs pack install @devops      # or a whole group (tdocs pack list shows them)
@@ -12,8 +12,8 @@ tdocs shows documentation in your terminal, in the style of man pages. Here are 
     tdocs -g 'errdefer|@panic' -t zig   # grep: every line matching the regex (-p page, -s/-i case, -w word, -F plain text)
     tdocs -f operators              # find pages by name or title
 
-In a page, keys work like vim: `5j`, `gg`/`G`, `:42`, `H`/`M`/`L`, `zt`/`zz`/`zb`, `{`/`}`, `/regex` and `?regex` (smartcase),
-`:set nu` / `:set rnu` (saved), `:grep words` (or `S`) to search every page, `:open name` (or `O`) to jump to a page, `F1` for all keys.
+In a page, the keys operate as in vim: `5j`, `gg`/`G`, `:42`, `H`/`M`/`L`, `zt`/`zz`/`zb`, `{`/`}`, `/regex` and `?regex` (smartcase),
+`:set nu` and `:set rnu` (tdocs saves these settings). Use `:grep words` (or `S`) to search all pages. Use `:open name` (or `O`) to go to a page. Push `F1` to see all the keys.
 
 ## Your own notes
 
@@ -29,32 +29,46 @@ tdocs pack remove notes
 
 **Note:**
 
-- tdocs copies your notes into a local pack under the data directory. It never changes the source.
-- It skips hidden folders, such as `.obsidian` and `.git`.
+- tdocs copies your notes into a local pack in the data directory. It does not change the source.
+- It ignores hidden folders, such as `.obsidian` and `.git`.
 
 ## Install
 
-Download a build for Linux (x64), Windows (x64) or macOS (Apple silicon) from the [releases](https://github.com/tung1883/tdocs/releases), or use Homebrew:
+Download a program for Linux (x64), Windows (x64) or macOS (Apple silicon) from the [releases](https://github.com/tung1883/tdocs/releases). As an alternative, use Homebrew:
 
 ```
 brew install tung1883/tap/tdocs
 ```
 
-Or build it with Rust: `cargo install --git https://github.com/tung1883/tdocs --locked`.
+You can also build it with Rust: `cargo install --git https://github.com/tung1883/tdocs --locked`.
 
-## How pages look
+## Page layout
 
-Your own Markdown, HTML and PDF files keep their headings, bold, italic and code; code blocks sit on a shaded panel. Tables stay in columns at any window width, callouts keep their bar, simple Mermaid flowcharts are drawn as boxes, and local pictures are shown in terminals with 24-bit colour. Two-column PDFs are read one column after the other.
+Your Markdown, HTML and PDF files keep their headings, bold text, italic text and code:
 
-The mouse works in a page: the wheel scrolls, dragging selects lines (`y` or right click copies them), a double click follows a `[[link]]` or searches for the word, and a click on the status bar lists the sections. `:set nomouse` gives the mouse back to the terminal.
+- Code blocks are on a shaded panel.
+- Tables keep their columns at each window width.
+- Callouts keep their bar.
+- tdocs draws simple Mermaid flowcharts as boxes.
+- Terminals with 24-bit color show local pictures.
+- tdocs reads a PDF with two columns one column at a time.
+
+You can use the mouse in a page:
+
+- Turn the wheel to scroll.
+- Drag to select lines. To copy them, push `y` or click the right button.
+- Double-click a `[[link]]` to go to it. Double-click a word to search for it.
+- Click the status bar to see the list of sections.
+
+To give the mouse back to the terminal, use `:set nomouse`.
 
 ## Library
 
-The converters, pack format, search and layout are in [`crates/libtdocs`](crates/libtdocs), which has no terminal code.
+[`crates/libtdocs`](crates/libtdocs) contains the converters, the pack format, the search and the layout. It has no terminal code.
 
-## Building the docs from source
+## Build the documentation from source
 
-The generated packs under `docs/` are not all in git. On Linux, macOS or Windows you need Python 3.8+, git and curl:
+Git does not contain all the packs in `docs/`. On Linux, macOS or Windows, you need Python 3.8 or later, git and curl:
 
 ```
 python -m pip install -r tools/requirements.txt   # pyyaml, only used for the docker pack
@@ -63,7 +77,7 @@ python tools/import_all.py --list                  # or pick: python tools/impor
 python tools/build_packs.py                        # zip the packs into dist/
 ```
 
-Everything is fetched from upstream, nothing is read from your own machine. A failed import keeps the old folder.
+The scripts get all the data from the original sources. They do not read data from your computer. If an import fails, the old folder stays.
 
 ## Sources and licenses
 

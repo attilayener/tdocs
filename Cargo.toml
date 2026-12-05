@@ -2,7 +2,7 @@
 name = "tdocs"
 version = "0.2.0"
 edition = "2021"
-description = "Terminal documentation reader: man-page style pages and ranked search for any language or tool, installed as packs"
+description = "Read documentation in the terminal: pages in man style and ranked search for languages and tools, installed as packs"
 license = "MIT"
 
 [workspace]

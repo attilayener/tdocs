@@ -1,29 +1,31 @@
 # libtdocs
 
-Turn Markdown and HTML into searchable terminal pages: convert, pack, search and lay out. It is the library behind the [`tdocs`](https://github.com/tung1883/tdocs) command.
+A library that changes Markdown and HTML into terminal pages that you can search. It converts, packs, searches and arranges the pages. The [`tdocs`](https://github.com/tung1883/tdocs) command uses this library.
 
 ```rust
 let page = libtdocs::markdown::convert("# Title\n\nSome *text*.", "title.md", "title");
 assert!(page.contains("Some text."));
 ```
 
-| Module | Does |
+| Module | Function |
 |---|---|
-| `markdown`, `html` | a document to page text |
-| `index` | builds a pack from pages, opens it, finds pages and sections |
-| `searchidx` | the on-disk search index |
-| `diagram` | simple Mermaid flowcharts to box drawings |
-| `style` | bold, italic, code and pictures, kept beside the page text |
-| `render` | a page and a width to screen rows, and rows to marked spans, with no terminal types |
-| `format` | the page format |
+| `markdown`, `html` | Change a document into page text. |
+| `index` | Makes a pack from pages, opens the pack, and finds pages and sections. |
+| `searchidx` | The search index on the disk. |
+| `diagram` | Changes simple Mermaid flowcharts into drawings made of box characters. |
+| `style` | Keeps bold, italic, code and pictures apart from the page text. |
+| `render` | Changes a page and a width into screen rows, then into marked spans. It does not use terminal types. |
+| `format` | The page format. |
 
 ## Limits
 
-- Tables are not aligned in columns; links lose their address; images are dropped.
-- Callouts, wiki links, math and diagrams stay as written.
-- Widths are counted in characters, so wide characters take more room than counted.
-- PDF is not part of the library.
+- Tables do not have aligned columns. Links lose their addresses. The library removes images.
+- Callouts, wiki links, math and diagrams stay as the author wrote them.
+- The library counts the width in characters. Thus wide characters use more space than the count shows.
+- The library does not include PDF functions.
 
-Before 1.0 the API may change between minor versions.
+Before version 1.0, a new minor version can change the API.
 
-Licensed under MIT or Apache-2.0, as you choose.
+## License
+
+MIT or Apache-2.0. You can select the license.
