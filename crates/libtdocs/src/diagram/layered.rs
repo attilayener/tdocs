@@ -39,22 +39,53 @@ struct Cell {
     text: Option<char>,
 }
 
-/// The layer of each node: one below its deepest parent. `None` when the links run in a circle.
-fn layers(count: usize, edges: &[Edge]) -> Option<Vec<usize>> {
-    let mut layer = vec![0; count];
+/// The layer of each node, ignoring links that close a cycle. Edges whose index is true in the
+/// returned mask point back to an earlier layer and are drawn in a lane beside the drawing.
+fn layers(count: usize, edges: &[Edge]) -> (Vec<usize>, Vec<bool>) {
+    let mut back = vec![false; edges.len()];
+    let mut state = vec![0u8; count]; // 0 new, 1 open, 2 done
+    fn dfs(n: usize, edges: &[Edge], state: &mut [u8], back: &mut [bool]) {
+        state[n] = 1;
+        for (i, e) in edges.iter().enumerate() {
+            if e.from != n {
+                continue;
+            }
+            match state[e.to] {
+                0 => dfs(e.to, edges, state, back),
+                1 => back[i] = true,
+                _ => {}
+            }
+        }
+        state[n] = 2;
+    }
+    for n in 0..count {
+        if state[n] == 0 {
+            dfs(n, edges, &mut state, &mut back);
+        }
+    }
+    let mut layer = vec![0usize; count];
     for _ in 0..=count {
         let mut moved = false;
-        for e in edges {
+        for (i, e) in edges.iter().enumerate() {
+            if back[i] {
+                continue;
+            }
             if layer[e.to] <= layer[e.from] {
                 layer[e.to] = layer[e.from] + 1;
                 moved = true;
             }
         }
         if !moved {
-            return Some(layer);
+            break;
         }
     }
-    None
+    // A link that still points upward after layering is also drawn beside the drawing.
+    for (i, e) in edges.iter().enumerate() {
+        if layer[e.to] <= layer[e.from] {
+            back[i] = true;
+        }
+    }
+    (layer, back)
 }
 
 pub(super) fn draw(labels: &[String], edges: &[Edge], max_width: usize) -> Option<Vec<String>> {
@@ -62,10 +93,17 @@ pub(super) fn draw(labels: &[String], edges: &[Edge], max_width: usize) -> Optio
     if labels.len() > 40 || edges.len() > 60 || labels.iter().chain(edges.iter().map(|e| &e.label)).any(|l| display_width(l) != l.chars().count()) {
         return None;
     }
-    let depth = layers(labels.len(), edges)?;
-    let mut places: Vec<Place> = labels.iter().enumerate().map(|(n, l)| Place { node: Some(n), layer: depth[n], x: 0, width: l.chars().count() + 4 }).collect();
+    let (depth, back) = layers(labels.len(), edges);
+    let mut places: Vec<Place> = labels
+        .iter()
+        .enumerate()
+        .map(|(n, l)| Place { node: Some(n), layer: depth[n], x: 0, width: l.chars().count() + 4 })
+        .collect();
     let mut hops = Vec::new();
     for (edge, e) in edges.iter().enumerate() {
+        if back[edge] {
+            continue;
+        }
         let mut from = e.from;
         for layer in depth[e.from] + 1..depth[e.to] {
             places.push(Place { node: None, layer, x: 0, width: 1 });
@@ -83,13 +121,100 @@ pub(super) fn draw(labels: &[String], edges: &[Edge], max_width: usize) -> Optio
 
     let last = places.iter().map(|p| p.layer).max()?;
     let mut canvas: Vec<Vec<Cell>> = Vec::new();
+    let mut node_row = vec![0usize; labels.len()];
     for layer in 0..=last {
+        for place in places.iter().filter(|p| p.layer == layer) {
+            if let Some(node) = place.node {
+                node_row[node] = canvas.len() + 1;
+            }
+        }
         boxes(&mut canvas, &places, &hops, labels, layer, total);
         if layer < last {
             channel(&mut canvas, &places, &hops, edges, layer, total)?;
         }
     }
+
+    let mut back_edges: Vec<usize> = (0..edges.len()).filter(|&i| back[i]).collect();
+    back_edges.sort_by_key(|&i| (depth[edges[i].from], depth[edges[i].to], i));
+    for (lane, edge) in back_edges.into_iter().enumerate() {
+        let e = &edges[edge];
+        let from_row = node_row[e.from];
+        let to_row = node_row[e.to];
+        let (high, low) = if from_row <= to_row { (from_row, to_row) } else { (to_row, from_row) };
+        let from_right = places[e.from].x + places[e.from].width - 1;
+        let to_right = places[e.to].x + places[e.to].width - 1;
+        let lane_x = total + 2 + lane * 2;
+        let width = lane_x + 1;
+        if width > max_width {
+            return None;
+        }
+        for row in &mut canvas {
+            row.resize(width, Cell::default());
+        }
+        for x in from_right + 1..lane_x {
+            join_h(&mut canvas, from_row, x);
+        }
+        for x in to_right + 1..lane_x {
+            join_h(&mut canvas, to_row, x);
+        }
+        for row in (high + 1)..low {
+            join_v(&mut canvas, row, lane_x);
+        }
+        // corners and box junctions
+        put(&mut canvas[from_row], from_right, '┤');
+        put(&mut canvas[to_row], to_right, '┤');
+        if from_row == to_row {
+            set_lines(&mut canvas, from_row, lane_x, LEFT);
+        } else if from_row < to_row {
+            // source above target: goes down at lane
+            set_lines(&mut canvas, from_row, lane_x, LEFT | DOWN);
+            set_lines(&mut canvas, to_row, lane_x, LEFT | UP);
+            let arrow_row = (from_row + 2).min(to_row.saturating_sub(1));
+            if arrow_row < canvas.len() {
+                put(&mut canvas[arrow_row], lane_x, '▼');
+            }
+        } else {
+            // source below target: goes up at lane
+            set_lines(&mut canvas, from_row, lane_x, LEFT | UP);
+            set_lines(&mut canvas, to_row, lane_x, LEFT | DOWN);
+            let arrow_row = (to_row + 2).min(from_row.saturating_sub(1));
+            if arrow_row < canvas.len() {
+                put(&mut canvas[arrow_row], lane_x, '▲');
+            }
+        }
+        if !e.label.is_empty() {
+            let row = if high >= 2 { high - 2 } else { low + 2 };
+            let start = to_right + 2;
+            if row < canvas.len() && start + e.label.chars().count() < lane_x {
+                for (i, c) in e.label.chars().enumerate() {
+                    if canvas[row][start + i].lines == 0 && canvas[row][start + i].text.is_none() {
+                        put(&mut canvas[row], start + i, c);
+                    }
+                }
+            }
+        }
+    }
+
     Some(canvas.iter().map(|row| row.iter().filter_map(shown).collect::<String>().trim_end().to_string()).collect())
+}
+
+fn join_h(canvas: &mut [Vec<Cell>], row: usize, x: usize) {
+    if let Some(cell) = canvas.get_mut(row).and_then(|r| r.get_mut(x)) {
+        cell.lines |= LEFT | RIGHT;
+    }
+}
+
+fn join_v(canvas: &mut [Vec<Cell>], row: usize, x: usize) {
+    if let Some(cell) = canvas.get_mut(row).and_then(|r| r.get_mut(x)) {
+        cell.lines |= UP | DOWN;
+    }
+}
+
+fn set_lines(canvas: &mut [Vec<Cell>], row: usize, x: usize, lines: u8) {
+    if let Some(cell) = canvas.get_mut(row).and_then(|r| r.get_mut(x)) {
+        cell.lines |= lines;
+        cell.text = None;
+    }
 }
 
 /// Where the first layer starts before the drawing is moved to the left edge: room for layers below

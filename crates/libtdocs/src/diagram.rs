@@ -240,9 +240,13 @@ mod tests {
     }
 
     #[test]
-    fn circles_are_listed() {
-        let drawn = flowchart("graph TD\n A --> B\n B --> A").unwrap();
-        assert_eq!(drawn, ["A ───► B", "B ───► A"]);
+    fn cycles_are_drawn_with_a_back_lane() {
+        let drawn = flowchart("graph TD\n A[Start] --> B[Work]\n B --> A").unwrap().join("\n");
+        for part in ["Start", "Work", "▼", "▲"] {
+            assert!(drawn.contains(part), "{part} missing in\n{drawn}");
+        }
+        // the loop-back goes up a lane beside the drawing, not as a listed link
+        assert!(!drawn.contains("──▶"), "{drawn}");
     }
 
     #[test]
